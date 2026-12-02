@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.env
+.idea/
+.vscode/
+*.log
+
+# 运行时写进工作区的交付物。示例材料仍要进仓库。
+workspace/**/*.md
+workspace/**/*.docx

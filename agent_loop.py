@@ -1,0 +1,783 @@
+"""自己写的工具循环。
+
+先按 OpenAI 兼容接口发送 tools，读响应里的 tool_calls。
+New API 后面的 deepseek-flash 和 glm-4 有时不回 tool_calls，或者直接拒绝 tools 字段。
+这时改从正文里认一个 JSON：{"tool":"...", "arguments":{...}}，结束则是 {"final":"..."}。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+
+import tools
+from openai import APIConnectionError, APIStatusError, AuthenticationError, OpenAI
+
+log = logging.getLogger("workbuddy")
+
+MODELS = ("deepseek-flash", "glm-4")
+DEFAULT_MODEL = "deepseek-flash"
+DEFAULT_BASE_URL = "http://127.0.0.1:3000/v1"
+MAX_ROUNDS = 8
+
+SYSTEM_PROMPT = """你是办公助手。用户交来一件工作，你把它做完，并留下可以打开的文件。不要闲聊。
+
+做法：
+1. 先调用 set_plan，用 2 到 5 条短句写出步骤。
+2. 需要材料时用 list_files、read_file。只能读授权工作区里的文件。
+3. 只有用户在任务里给出了 http(s) 链接，或该链接在允许名单里，才可以 fetch_url。不要搜索，不要顺着页面继续抓别的链接。
+4. 交付物用 write_file 写成 Markdown，路径用相对路径，例如 会议纪要.md。系统会先请用户确认，确认前不要说文件已经保存。
+5. 写完后用两三句话说明写了什么、文件叫什么。说明里不要重复贴出全文。
+
+限制：
+- 不要编造引用、数字和文件内容。读不到就说读不到。
+- 不要让用户替你执行命令。
+
+如果接口不能使用函数调用，每次只输出一个 JSON 对象，不要加别的字：
+{"tool":"工具名","arguments":{}}
+没有工具要调用时，输出：
+{"final":"给用户的说明"}
+"""
+
+KNOWN_TOOLS = {"set_plan", "list_files", "read_file", "fetch_url", "write_file"}
+
+TOOL_SPECS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "set_plan",
+            "description": "公布当前任务的步骤。动手前先调用，步骤变了再调用一次。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "按顺序的中文短句，2 到 5 条",
+                    }
+                },
+                "required": ["steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "列出授权工作区中的文件。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subdir": {"type": "string", "description": "工作区内的子目录，可空"}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "读取授权工作区里的文本文件。",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "相对路径"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "打开用户给出的或允许名单内的一条公开 http(s) 链接，取出正文供引用。",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "请求把 Markdown 写入工作区。真正落盘前会请用户确认，覆盖也要确认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对路径，报告用 .md"},
+                    "content": {"type": "string", "description": "完整 Markdown 正文"},
+                    "also_docx": {
+                        "type": "boolean",
+                        "description": "为 true 时建议同时导出同名 docx，仍需用户确认",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+]
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass
+class Call:
+    id: str
+    name: str
+    arguments: dict
+    native: bool
+
+
+class Task:
+    def __init__(
+        self,
+        text: str,
+        model: str,
+        base_url: str,
+        api_key: str,
+        workspace,
+        allowlist: str,
+        model_timeout: float = 90,
+    ):
+        self.id = uuid.uuid4().hex
+        self.text = text
+        first = text.strip().splitlines()[0]
+        self.title = first if len(first) <= 32 else first[:32] + "…"
+        self.model = model
+        self.base_url = base_url
+        self.api_key = api_key
+        self.workspace = workspace
+        self.allowlist = allowlist
+        self.model_timeout = model_timeout
+        self.status = "running"
+        self.phase = "planning"
+        self.plan: list[str] = []
+        self.events: list[dict] = []
+        self.user_texts = [text]
+        self.messages: list[dict] = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": text},
+        ]
+        self.pending: dict | None = None
+        self.confirm_event = threading.Event()
+        self.confirm_result: dict | None = None
+        self.deliverables: list[str] = []
+        self.error: dict | None = None
+        self.created_at = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.lock = threading.Lock()
+        self.tools_rejected = False
+        self.turns = 0
+        self.thread: threading.Thread | None = None
+        self._seq = 0
+        self.add_event("user", content=text)
+
+    def add_user(self, text: str) -> None:
+        self.user_texts.append(text)
+        self.messages.append({"role": "user", "content": text})
+        self.add_event("user", content=text)
+
+    def add_event(self, kind: str, **fields) -> dict:
+        with self.lock:
+            self._seq += 1
+            event = {"id": self._seq, "kind": kind, "at": time.strftime("%H:%M:%S"), **fields}
+            self.events.append(event)
+            return event
+
+    def set_phase(self, phase: str) -> None:
+        with self.lock:
+            if self.phase == phase:
+                return
+            self.phase = phase
+        self.add_event("phase", phase=phase)
+
+    def to_public(self) -> dict:
+        with self.lock:
+            deliverables = list(self.deliverables)
+            pending = dict(self.pending) if self.pending else None
+            events = [dict(item) for item in self.events]
+            plan = list(self.plan)
+            error = dict(self.error) if self.error else None
+            snapshot = {
+                "id": self.id,
+                "title": self.title,
+                "model": self.model,
+                "status": self.status,
+                "phase": self.phase,
+                "plan": plan,
+                "events": events,
+                "pending_write": pending,
+                "error": error,
+                "turns": self.turns,
+                "created_at": self.created_at,
+            }
+        files = []
+        for rel in deliverables:
+            path = self.workspace / rel
+            files.append({"name": rel, "size": path.stat().st_size if path.is_file() else 0})
+        snapshot["deliverables"] = files
+        snapshot["preview"] = _preview(self.workspace, deliverables)
+        return snapshot
+
+    def summary(self) -> dict:
+        with self.lock:
+            return {
+                "id": self.id,
+                "title": self.title,
+                "model": self.model,
+                "status": self.status,
+                "phase": self.phase,
+                "created_at": self.created_at,
+                "turns": self.turns,
+            }
+
+
+def _preview(workspace, deliverables: list[str]) -> dict | None:
+    names = [name for name in deliverables if name.lower().endswith(".md")]
+    if not names:
+        return None
+    path = workspace / names[-1]
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    if len(text) > 20_000:
+        text = text[:20_000] + "\n…"
+    return {"name": names[-1], "content": text}
+
+
+def normalize_base_url(url: str) -> str:
+    value = (url or "").strip().rstrip("/")
+    if not value:
+        value = DEFAULT_BASE_URL
+    if not (value.startswith("http://") or value.startswith("https://")):
+        raise ConfigError("网关地址要以 http:// 或 https:// 开头。")
+    from urllib.parse import urlsplit
+
+    path = urlsplit(value).path.rstrip("/")
+    if path == "":
+        value += "/v1"
+    return value
+
+
+def resolve_key(provided: str, environ_key: str) -> str:
+    key = (provided or "").strip() or (environ_key or "").strip()
+    if not key:
+        raise ConfigError("先填写 sk- 密钥，或在环境变量 NEWAPI_API_KEY 里配置。密钥不要写进仓库。")
+    if not key.startswith("sk-"):
+        raise ConfigError("这把密钥不是 sk- 开头。请用 New API 管理页发出来的密钥。")
+    return key
+
+
+def resolve_model(name: str) -> str:
+    chosen = (name or "").strip() or DEFAULT_MODEL
+    if chosen not in MODELS:
+        raise ConfigError("模型只能选 deepseek-flash 或 glm-4。")
+    return chosen
+
+
+def run_task(task: Task, confirm_timeout: float = 600, client: OpenAI | None = None) -> None:
+    try:
+        _run(task, confirm_timeout, client)
+    except Exception as exc:
+        code, message, hint = classify_error(exc)
+        secret = task.api_key
+        if secret:
+            message = message.replace(secret, "sk-…")
+            hint = hint.replace(secret, "sk-…")
+        task.error = {"code": code, "message": message, "hint": hint}
+        with task.lock:
+            task.status = "error"
+        task.add_event("error", code=code, message=message, hint=hint)
+        log.error("task %s failed: %s", task.id, type(exc).__name__)
+
+
+def _run(task: Task, confirm_timeout: float, client: OpenAI | None) -> None:
+    task.turns += 1
+    task.set_phase("planning")
+    owned = client or OpenAI(
+        base_url=task.base_url,
+        api_key=task.api_key,
+        timeout=task.model_timeout,
+        max_retries=0,
+    )
+    for _round in range(MAX_ROUNDS):
+        message = _complete(owned, task)
+        calls, final_text = interpret(message)
+        if not calls:
+            task.set_phase("delivering")
+            text = (final_text if final_text is not None else "") or ""
+            text = text.strip() or "（模型没有留下说明）"
+            task.messages.append({"role": "assistant", "content": text})
+            task.add_event("assistant", content=text)
+            with task.lock:
+                task.status = "done"
+                task.pending = None
+            return
+
+        names = [call.name for call in calls]
+        if "write_file" in names:
+            task.set_phase("delivering")
+        elif any(name != "set_plan" for name in names):
+            task.set_phase("acting")
+
+        if calls[0].native:
+            task.messages.append(_assistant_native(message))
+            for call in calls:
+                result = _execute(task, call, confirm_timeout)
+                task.messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+        else:
+            task.messages.append({"role": "assistant", "content": message.content or ""})
+            chunks = []
+            for call in calls:
+                result = _execute(task, call, confirm_timeout)
+                chunks.append(f"工具 {call.name} 的结果：\n{result}")
+            task.messages.append({"role": "user", "content": "\n\n".join(chunks)})
+
+    task.error = {
+        "code": "limit",
+        "message": "这一轮步骤太多，先停下来。",
+        "hint": "可以追问，让它从当前结果接着做；或者把任务拆小一点。",
+    }
+    with task.lock:
+        task.status = "error"
+    task.add_event("error", **task.error)
+
+
+def _complete(client: OpenAI, task: Task):
+    kwargs = {
+        "model": task.model,
+        "messages": task.messages,
+        "temperature": 0.2,
+        "max_tokens": 4096,
+    }
+    if not task.tools_rejected:
+        kwargs["tools"] = TOOL_SPECS
+        kwargs["tool_choice"] = "auto"
+    try:
+        response = client.chat.completions.create(**kwargs)
+    except Exception as exc:
+        if task.tools_rejected or not tools_were_rejected(exc):
+            raise
+        task.tools_rejected = True
+        task.add_event("note", summary="这个模型没有接受函数调用，改为从正文里的 JSON 识别工具。")
+        task.messages.append(
+            {
+                "role": "system",
+                "content": "函数调用不可用。接下来每次只输出一个 JSON 对象："
+                '{"tool":"工具名","arguments":{}} 或 {"final":"给用户的说明"}。不要输出别的文字。',
+            }
+        )
+        kwargs.pop("tools", None)
+        kwargs.pop("tool_choice", None)
+        kwargs["messages"] = task.messages
+        response = client.chat.completions.create(**kwargs)
+    if not response.choices:
+        raise RuntimeError("模型没有返回内容")
+    return response.choices[0].message
+
+
+def _execute(task: Task, call: Call, confirm_timeout: float) -> str:
+    try:
+        return _dispatch(task, call, confirm_timeout)
+    except tools.ToolError as exc:
+        _record_partial(task, exc.written)
+        event = task.add_event("tool", name=call.name or "?", status="error", summary=str(exc))
+        event["status"] = "error"
+        return str(exc)
+    except Exception:
+        log.error("tool %s crashed", call.name, exc_info=True)
+        task.add_event("tool", name=call.name or "?", status="error", summary="工具执行失败")
+        return "工具执行失败。"
+
+
+def _record_partial(task: Task, written: list[str]) -> None:
+    if not written:
+        return
+    with task.lock:
+        for item in written:
+            if item in task.deliverables:
+                task.deliverables.remove(item)
+            task.deliverables.append(item)
+
+
+def _dispatch(task: Task, call: Call, confirm_timeout: float) -> str:
+    name = call.name
+    args = call.arguments or {}
+    if name == "set_plan":
+        return _set_plan(task, args.get("steps"))
+    if name == "list_files":
+        event = task.add_event("tool", name=name, status="running", summary="正在查看工作区")
+        try:
+            listing = tools.list_files(task.workspace, str(args.get("subdir") or ""))
+        except tools.ToolError as exc:
+            event["status"] = "error"
+            event["summary"] = str(exc)
+            return str(exc)
+        count = len([line for line in listing.splitlines() if line and not line.startswith("只列出")])
+        event["status"] = "done"
+        event["summary"] = "工作区是空的" if not listing else f"看到 {count} 个文件"
+        return listing or "工作区里还没有文件。"
+    if name == "read_file":
+        path = str(args.get("path") or "").strip()
+        event = task.add_event("tool", name=name, status="running", summary=f"正在读取 {path or '文件'}")
+        try:
+            text = tools.read_file(task.workspace, path)
+        except tools.ToolError as exc:
+            event["status"] = "error"
+            event["summary"] = str(exc)
+            return str(exc)
+        event["status"] = "done"
+        event["summary"] = f"已读取 {path}"
+        return text
+    if name == "fetch_url":
+        url = str(args.get("url") or "").strip()
+        event = task.add_event("tool", name=name, status="running", summary=f"正在打开 {url or '链接'}")
+        try:
+            body = tools.fetch_url(url, "\n".join(task.user_texts), task.allowlist)
+        except tools.ToolError as exc:
+            event["status"] = "error"
+            event["summary"] = str(exc)
+            return str(exc)
+        event["status"] = "done"
+        event["summary"] = f"已打开 {url}"
+        return body
+    if name == "write_file":
+        return _write(task, args, confirm_timeout)
+    task.add_event("tool", name=name or "?", status="error", summary="没有这个工具")
+    return "没有这个工具。可用的是 set_plan、list_files、read_file、fetch_url、write_file。"
+
+
+def _set_plan(task: Task, steps) -> str:
+    clean: list[str] = []
+    if isinstance(steps, list):
+        for step in steps:
+            if isinstance(step, str) and step.strip():
+                clean.append(step.strip())
+            elif isinstance(step, dict) and str(step.get("title") or step.get("step") or "").strip():
+                clean.append(str(step.get("title") or step.get("step")).strip())
+    if not clean:
+        task.add_event("tool", name="set_plan", status="error", summary="计划是空的")
+        return "步骤是空的。请给出 2 到 5 条短句。"
+    with task.lock:
+        task.plan = clean
+    task.add_event("plan", steps=clean)
+    task.add_event("tool", name="set_plan", status="done", summary=f"已列出 {len(clean)} 步")
+    return "已记录计划：" + "；".join(clean)
+
+
+def _write(task: Task, args: dict, confirm_timeout: float) -> str:
+    path = str(args.get("path") or "").strip()
+    content = args.get("content")
+    if not isinstance(content, str):
+        content = "" if content is None else str(content)
+    try:
+        target = tools.resolve(task.workspace, path)
+        rel = tools.relative(task.workspace, target)
+    except tools.ToolError as exc:
+        task.add_event("tool", name="write_file", status="error", summary=str(exc))
+        return str(exc)
+    if not content.strip():
+        task.add_event("tool", name="write_file", status="error", summary="内容是空的，没有写入")
+        return "内容是空的，没有写入。"
+    if len(content) > 200_000:
+        task.add_event("tool", name="write_file", status="error", summary="内容太长，没有写入")
+        return "内容超过 20 万字，没有写入。"
+
+    overwrite = target.exists()
+    suggest_docx = bool(args.get("also_docx")) or rel.lower().endswith(".md")
+    event = task.add_event(
+        "tool",
+        name="write_file",
+        status="awaiting_confirmation",
+        summary=("将覆盖 " if overwrite else "将新建 ") + rel,
+    )
+    pending = {
+        "path": rel,
+        "overwrite": overwrite,
+        "preview": content[:2000],
+        "truncated": len(content) > 2000,
+        "chars": len(content),
+        "also_docx": suggest_docx,
+    }
+    with task.lock:
+        task.confirm_event.clear()
+        task.confirm_result = None
+        task.pending = pending
+        task.status = "awaiting_confirmation"
+    signaled = task.confirm_event.wait(confirm_timeout)
+    with task.lock:
+        decision = dict(task.confirm_result or {})
+        task.pending = None
+        if task.status == "awaiting_confirmation":
+            task.status = "running"
+    if not signaled or not decision.get("approved"):
+        reason = "等待确认超时，没有写入。" if not signaled else "用户拒绝了这次写入，文件没有改动。"
+        event["status"] = "rejected"
+        event["summary"] = reason
+        return reason
+
+    try:
+        written = tools.write_file(
+            task.workspace,
+            rel,
+            content,
+            also_docx=_as_bool(decision.get("also_docx")),
+        )
+    except tools.ToolError as exc:
+        _record_partial(task, exc.written)
+        event["status"] = "error"
+        event["summary"] = str(exc)
+        return str(exc)
+    _record_partial(task, written)
+    event["status"] = "done"
+    event["summary"] = "已写入 " + "、".join(written)
+    return "已写入：" + "、".join(written) + "。请告诉用户文件名，不要声称还有别的文件。"
+
+
+def _assistant_native(message) -> dict:
+    tool_calls = []
+    for call in message.tool_calls or []:
+        arguments = call.function.arguments
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments or {}, ensure_ascii=False)
+        tool_calls.append(
+            {
+                "id": call.id or f"call_{uuid.uuid4().hex[:8]}",
+                "type": "function",
+                "function": {"name": call.function.name, "arguments": arguments or "{}"},
+            }
+        )
+    payload: dict = {"role": "assistant", "tool_calls": tool_calls}
+    if message.content:
+        payload["content"] = message.content
+    return payload
+
+
+def interpret(message) -> tuple[list[Call], str | None]:
+    native: list[Call] = []
+    for call in message.tool_calls or []:
+        native.append(
+            Call(
+                id=call.id or f"call_{uuid.uuid4().hex[:8]}",
+                name=call.function.name or "",
+                arguments=_coerce_args(call.function.arguments),
+                native=True,
+            )
+        )
+    if native:
+        return native, None
+    content = message.content if isinstance(message.content, str) else ""
+    parsed = parse_tool_payload(content)
+    if not isinstance(parsed, dict):
+        return [], content
+    calls = _calls_from_payload(parsed)
+    if calls:
+        return calls, None
+    if "final" in parsed:
+        final = parsed.get("final")
+        if isinstance(final, str):
+            return [], final
+        return [], json.dumps(final, ensure_ascii=False)
+    return [], content
+
+
+def _calls_from_payload(parsed: dict) -> list[Call]:
+    items = parsed.get("tool_calls")
+    calls: list[Call] = []
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name, arguments = _name_and_args(item)
+            if name in KNOWN_TOOLS:
+                calls.append(Call(id=f"fallback_{uuid.uuid4().hex[:8]}", name=name, arguments=arguments, native=False))
+        return calls
+    name, arguments = _name_and_args(parsed)
+    if name in KNOWN_TOOLS:
+        calls.append(Call(id=f"fallback_{uuid.uuid4().hex[:8]}", name=name, arguments=arguments, native=False))
+    return calls
+
+
+def _name_and_args(item: dict) -> tuple[str, dict]:
+    function = item.get("function") if isinstance(item.get("function"), dict) else {}
+    name = item.get("tool") or item.get("name") or function.get("name") or ""
+    arguments = item.get("arguments")
+    if arguments is None:
+        arguments = function.get("arguments")
+    return str(name or ""), _coerce_args(arguments)
+
+
+def parse_tool_payload(content: str) -> dict | None:
+    text = (content or "").strip()
+    if not text or not isinstance(text, str):
+        return None
+    candidates: list[str] = []
+    candidates.extend(block.strip() for block in re.findall(r"```(?:json)?\s*([\s\S]*?)```", text, re.I))
+    wrapped = re.search(r"<(?:tool_call|tool)>\s*([\s\S]*?)\s*</(?:tool_call|tool)>", text, re.I)
+    if wrapped:
+        candidates.append(wrapped.group(1).strip())
+    candidates.append(text)
+    for candidate in candidates:
+        found = _payload_in(candidate)
+        if found is not None:
+            return found
+    return None
+
+
+def _payload_in(candidate: str) -> dict | None:
+    direct = _loads_obj(candidate.strip())
+    if _is_payload(direct):
+        return direct
+    sliced = _slice_object(candidate)
+    obj = _loads_obj(sliced)
+    if not _is_payload(obj):
+        return None
+    extra = len(candidate.strip()) - len(sliced)
+    if candidate.strip().startswith("{") or extra < 80:
+        return obj
+    return None
+
+
+def _is_payload(obj) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if isinstance(obj.get("tool_calls"), list):
+        return True
+    if "final" in obj:
+        return True
+    name, _args = _name_and_args(obj)
+    return name in KNOWN_TOOLS
+
+
+def _loads_obj(text: str | None):
+    if not text:
+        return None
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _slice_object(text: str) -> str:
+    start = text.find("{")
+    if start < 0:
+        return ""
+    depth = 0
+    in_string = False
+    escape = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    return ""
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "是"}
+    return bool(value)
+
+
+def _coerce_args(raw) -> dict:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return {}
+        try:
+            loaded = json.loads(stripped)
+        except json.JSONDecodeError:
+            return {}
+        return loaded if isinstance(loaded, dict) else {}
+    return {}
+
+
+def tools_were_rejected(exc: BaseException) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status not in {400, 422}:
+        return False
+    parts = [str(exc)]
+    body = getattr(exc, "body", None)
+    if body is not None:
+        try:
+            parts.append(json.dumps(body, ensure_ascii=False) if not isinstance(body, str) else body)
+        except TypeError:
+            parts.append(str(body))
+    text = " ".join(parts).lower()
+    return "tool" in text or "function" in text
+
+
+def classify_error(exc: Exception) -> tuple[str, str, str]:
+    if isinstance(exc, ConfigError):
+        return (
+            "config",
+            str(exc),
+            "密钥写在页面的「连接」里，或放到环境变量 NEWAPI_API_KEY。不要写进代码仓库。",
+        )
+    if isinstance(exc, AuthenticationError) or (
+        isinstance(exc, APIStatusError) and exc.status_code in {401, 403}
+    ):
+        return (
+            "rejected",
+            "密钥被拒绝。",
+            "到 New API 管理页核对这把 sk- 密钥是否启用、没有过期、还有额度。管理页一般在 http://127.0.0.1:5000 。",
+        )
+    if isinstance(exc, APIConnectionError):
+        return (
+            "unreachable",
+            "连不上模型网关。",
+            "确认 New API 已在所填地址运行。默认是 http://127.0.0.1:3000/v1 。"
+            "端口没开时，双击「启动办公助手.bat」，或手动执行 wslc start new-api。",
+        )
+    if isinstance(exc, APIStatusError):
+        detail = _safe_detail(exc)
+        if exc.status_code == 404:
+            return (
+                "model",
+                "网关没有这个接口或模型。",
+                "地址要带到 /v1。模型用 deepseek-flash 或 glm-4，并确认渠道里已经接上了。",
+            )
+        return (
+            "gateway",
+            f"网关返回 {exc.status_code}。{detail}".strip(),
+            "看 New API 的日志。常见原因是模型名和渠道不一致，或额度用完。",
+        )
+    return ("gateway", "调用模型时出错。", str(exc)[:180])
+
+
+def _safe_detail(exc: APIStatusError) -> str:
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict) and error.get("message"):
+            text = str(error["message"])
+        else:
+            text = json.dumps(body, ensure_ascii=False)
+    else:
+        text = str(getattr(exc, "message", "") or exc)
+    return text.replace("\n", " ")[:180]
