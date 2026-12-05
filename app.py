@@ -114,6 +114,7 @@ def create_app(workspace: str | Path | None = None) -> Flask:
             allowlist=os.environ.get("FETCH_ALLOWLIST", ""),
             model_timeout=app.config["MODEL_TIMEOUT"],
         )
+        task.inflight = True
         with app.config["TASK_LOCK"]:
             app.config["TASKS"][task.id] = task
         _start(app, task)
@@ -147,8 +148,6 @@ def create_app(workspace: str | Path | None = None) -> Flask:
         task = _task(app, task_id)
         if task is None:
             return jsonify(ok=False, error="没有这个任务。"), 404
-        if task.status in {"running", "awaiting_confirmation"}:
-            return jsonify(ok=False, error="上一步还没结束。"), 409
         data = request.get_json(silent=True) or {}
         text = str(data.get("message") or "").strip()
         if not text:
@@ -156,21 +155,61 @@ def create_app(workspace: str | Path | None = None) -> Flask:
         if len(text) > 2000:
             return jsonify(ok=False, error="追问请控制在 2000 字以内。", code="config"), 400
         try:
-            if str(data.get("model") or "").strip():
-                task.model = resolve_model(str(data.get("model")))
-            if str(data.get("base_url") or "").strip():
-                task.base_url = normalize_base_url(str(data.get("base_url")))
-            if str(data.get("api_key") or "").strip():
-                task.api_key = resolve_key(str(data.get("api_key")), os.environ.get("NEWAPI_API_KEY", ""))
+            next_model = resolve_model(str(data.get("model"))) if str(data.get("model") or "").strip() else None
+            next_base = normalize_base_url(str(data.get("base_url"))) if str(data.get("base_url") or "").strip() else None
+            next_key = (
+                resolve_key(str(data.get("api_key")), os.environ.get("NEWAPI_API_KEY", ""))
+                if str(data.get("api_key") or "").strip()
+                else None
+            )
         except ConfigError as exc:
             return jsonify(ok=False, error=str(exc), code="config"), 400
-        task.add_user(text)
         with task.lock:
+            alive = task.thread is not None and task.thread.is_alive()
+            if task.inflight or task.writing or alive or task.status in {"running", "awaiting_confirmation"}:
+                if task.status == "awaiting_confirmation":
+                    message = "这条任务正在等你确认写入，追问没有开始。请先确认、先不写，或取消。"
+                elif task.status == "cancelled":
+                    message = "取消正在收尾，这一条追问没有开始。请等一下再发。"
+                else:
+                    message = "这条任务正在处理上一条，追问没有开始。请等它结束，或先取消。"
+                return jsonify(ok=False, error=message), 409
+            task.inflight = True
+            task.cancel_requested = False
+            task.writing = False
             task.status = "running"
             task.phase = "planning"
             task.error = None
             task.pending = None
+            task.confirm_result = None
+            task.confirm_event.clear()
+            if next_model:
+                task.model = next_model
+            if next_base:
+                task.base_url = next_base
+            if next_key:
+                task.api_key = next_key
+        task.add_user(text)
         _start(app, task)
+        return jsonify(ok=True, task=task.to_public())
+
+    @app.post("/api/tasks/<task_id>/cancel")
+    def cancel(task_id: str):
+        task = _task(app, task_id)
+        if task is None:
+            return jsonify(ok=False, error="没有这个任务。"), 404
+        with task.lock:
+            if task.writing:
+                return jsonify(ok=False, error="文件正在写入，这一下取消不了。"), 409
+            if task.status not in {"running", "awaiting_confirmation"}:
+                return jsonify(ok=False, error="这条任务没有在进行，不用取消。"), 409
+            task.cancel_requested = True
+            if task.status == "awaiting_confirmation":
+                task.confirm_result = {"approved": False, "cancelled": True, "also_docx": False}
+                task.confirm_event.set()
+            task.status = "cancelled"
+            task.pending = None
+        task.add_event("note", summary="已取消。未确认的内容不会写入。")
         return jsonify(ok=True, task=task.to_public())
 
     @app.get("/api/tasks/<task_id>/download/<path:rel>")

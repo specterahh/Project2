@@ -25,6 +25,49 @@ from agent_loop import parse_tool_payload
 
 API_KEY = "sk-test-key"
 FACT = "UNIQUE_FACT_周四中午前交出清单"
+TERMINAL = {"delivered", "answered", "no_file", "cancelled", "error"}
+
+
+class TrackingClient:
+    """记住测试客户端的响应，结束时关掉，避免 Windows 上文件句柄占着临时目录。"""
+
+    def __init__(self, client):
+        self._client = client
+        self._responses = []
+
+    def get(self, *args, **kwargs):
+        return self._remember(self._client.get(*args, **kwargs))
+
+    def post(self, *args, **kwargs):
+        return self._remember(self._client.post(*args, **kwargs))
+
+    def _remember(self, response):
+        self._responses.append(response)
+        return response
+
+    def close(self):
+        while self._responses:
+            response = self._responses.pop()
+            closer = getattr(response, "close", None)
+            if closer is None:
+                continue
+            try:
+                closer()
+            except Exception:
+                pass
+
+
+def cleanup_tmpdir(directory: tempfile.TemporaryDirectory) -> None:
+    last = None
+    for _ in range(10):
+        try:
+            directory.cleanup()
+            return
+        except OSError as exc:
+            last = exc
+            time.sleep(0.05)
+    if last is not None:
+        raise last
 
 
 def completion(content=None, tool_calls=None):
@@ -59,8 +102,12 @@ class ScriptedGateway:
     def __init__(self, script):
         self.script = list(script)
         self.requests = []
+        self.release = threading.Event()
+        self.release.set()
+        self.entered = threading.Event()
         handler = self._handler()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
@@ -81,12 +128,16 @@ class ScriptedGateway:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(length) if length else self.rfile.read(65536)
+                raw = self.rfile.read(length) if length else b""
                 try:
-                    body = json.loads(raw.decode() or "{}")
+                    body = json.loads(raw.decode("utf-8") or "{}")
                 except json.JSONDecodeError:
                     body = {"_raw": raw.decode("utf-8", "replace")}
                 gateway.requests.append(body)
+                gateway.entered.set()
+                if not gateway.release.wait(20):
+                    self._send(500, {"error": {"message": "gateway paused", "type": "server_error"}})
+                    return
                 if not gateway.script:
                     self._send(500, {"error": {"message": "script ended", "type": "server_error"}})
                     return
@@ -111,6 +162,7 @@ class ScriptedGateway:
         return Handler
 
     def close(self):
+        self.release.set()
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=3)
@@ -124,10 +176,11 @@ class AgentCase(unittest.TestCase):
         self.flask = app_module.create_app(self.workspace)
         self.flask.config["CONFIRM_TIMEOUT"] = 5
         self.flask.config["MODEL_TIMEOUT"] = 5
-        self.client = self.flask.test_client()
+        self.client = TrackingClient(self.flask.test_client())
         logging.getLogger("workbuddy").setLevel(logging.CRITICAL)
 
     def tearDown(self):
+        self.gateway.release.set()
         deadline = time.time() + 2
         while time.time() < deadline:
             busy = False
@@ -136,7 +189,7 @@ class AgentCase(unittest.TestCase):
                     if task.status == "awaiting_confirmation" and task.confirm_result is None:
                         task.confirm_result = {"approved": False, "also_docx": False}
                         task.confirm_event.set()
-                    if task.status in {"running", "awaiting_confirmation"}:
+                    if task.inflight or task.status in {"running", "awaiting_confirmation"}:
                         busy = True
             if not busy:
                 break
@@ -144,8 +197,9 @@ class AgentCase(unittest.TestCase):
         for task in self.flask.config["TASKS"].values():
             if task.thread is not None:
                 task.thread.join(timeout=6)
+        self.client.close()
         self.gateway.close()
-        self.tmp.cleanup()
+        cleanup_tmpdir(self.tmp)
 
     def start(self, text, **extra):
         payload = {
@@ -168,7 +222,7 @@ class AgentCase(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             last = response.get_json()["task"]
             self.assertNotIn(API_KEY, response.get_data(as_text=True))
-            if last["status"] == status:
+            if last["status"] == status and (status not in TERMINAL or not last.get("inflight")):
                 return last
             if status != "error" and last["status"] == "error":
                 self.fail(json.dumps(last["error"], ensure_ascii=False) + " events=" + json.dumps(last["events"], ensure_ascii=False)[:1500])
@@ -197,16 +251,26 @@ class NativeLoopTests(AgentCase):
         waiting = self.poll(task_id, "awaiting_confirmation")
         self.assertEqual(waiting["phase"], "delivering")
         self.assertEqual(waiting["plan"], ["读会议记录", "写一页说明"])
+        self.assertNotEqual(waiting["status_label"], "已交付")
+        self.assertEqual(waiting["status_label"], "等待你确认写入")
         self.assertFalse((self.workspace / "会议纪要.md").exists())
         self.assertFalse(waiting["pending_write"]["overwrite"])
+        self.assertEqual(waiting["pending_write"]["content"], report)
+        self.assertEqual(waiting["pending_write"]["preview"], report)
+        self.assertFalse(waiting["pending_write"]["truncated"])
+        self.assertEqual(
+            {item["path"]: item["action"] for item in waiting["pending_write"]["files"] if not item.get("optional")},
+            {"会议纪要.md": "create"},
+        )
         self.assertIn("会议纪要.md", waiting["pending_write"]["path"])
         self.assertTrue(any(item.get("name") == "read_file" and item.get("status") == "done" for item in waiting["events"]))
         self.assertTrue(any(FACT in json.dumps(body, ensure_ascii=False) for body in self.gateway.requests))
         self.assertTrue(self.gateway.requests[0].get("tools"))
 
         self.confirm(task_id, approved=True, also_docx=False)
-        done = self.poll(task_id, "done")
-        self.assertEqual((self.workspace / "会议纪要.md").read_text(encoding="utf-8"), report)
+        done = self.poll(task_id, "delivered")
+        self.assertEqual(done["status_label"], "已交付")
+        self.assertEqual((self.workspace / "会议纪要.md").read_bytes(), report.encode("utf-8"))
         self.assertEqual(done["preview"]["content"], report)
         self.assertEqual(done["preview"]["name"], "会议纪要.md")
         saved = self.client.get(f"/api/tasks/{task_id}/download/会议纪要.md")
@@ -228,7 +292,9 @@ class NativeLoopTests(AgentCase):
         task_id = self.start("写一份纪要")
         self.poll(task_id, "awaiting_confirmation")
         self.confirm(task_id, approved=False)
-        done = self.poll(task_id, "done")
+        done = self.poll(task_id, "no_file")
+        self.assertEqual(done["status_label"], "未生成文件")
+        self.assertNotEqual(done["status_label"], "已交付")
         self.assertFalse((self.workspace / "会议纪要.md").exists())
         self.assertTrue(any(item.get("status") == "rejected" for item in done["events"]))
         self.assertTrue(any(item.get("content") == "好的，没有写入。" for item in done["events"]))
@@ -243,10 +309,16 @@ class NativeLoopTests(AgentCase):
         task_id = self.start("把 notes.txt 改掉")
         waiting = self.poll(task_id, "awaiting_confirmation")
         self.assertTrue(waiting["pending_write"]["overwrite"])
-        self.assertEqual(target.read_text(encoding="utf-8"), "旧内容")
+        self.assertEqual(
+            {item["path"]: item["action"] for item in waiting["pending_write"]["files"] if not item.get("optional")},
+            {"notes.txt": "overwrite"},
+        )
+        self.assertEqual(target.read_bytes(), "旧内容".encode("utf-8"))
         self.confirm(task_id, approved=True)
-        self.poll(task_id, "done")
-        self.assertEqual(target.read_text(encoding="utf-8"), "新内容")
+        saved = self.poll(task_id, "delivered")
+        self.assertEqual(saved["status_label"], "已交付")
+        self.assertEqual(target.read_bytes(), "新内容".encode("utf-8"))
+        self.assertEqual(target.read_bytes().decode("utf-8"), waiting["pending_write"]["content"])
 
     def test_docx_export_after_confirm(self):
         content = "# 会议纪要\n\n- 周四前交出清单\n"
@@ -257,7 +329,8 @@ class NativeLoopTests(AgentCase):
         task_id = self.start("写纪要并导出")
         self.poll(task_id, "awaiting_confirmation")
         self.confirm(task_id, approved=True, also_docx=True)
-        done = self.poll(task_id, "done")
+        done = self.poll(task_id, "delivered")
+        self.assertEqual(done["status_label"], "已交付")
         names = [item["name"] for item in done["deliverables"]]
         self.assertIn("会议纪要.md", names)
         self.assertIn("会议纪要.docx", names)
@@ -277,7 +350,8 @@ class NativeLoopTests(AgentCase):
             completion(content="没有写到外面。"),
         ]
         task_id = self.start("写到上级目录")
-        done = self.poll(task_id, "done")
+        done = self.poll(task_id, "no_file")
+        self.assertEqual(done["status_label"], "未生成文件")
         self.assertFalse(outside.exists())
         self.assertTrue(any("工作区" in (item.get("summary") or "") for item in done["events"]))
         blob = json.dumps(self.gateway.requests, ensure_ascii=False)
@@ -297,7 +371,8 @@ class NativeLoopTests(AgentCase):
         ]
         with mock.patch("tools.socket.getaddrinfo", guard):
             task_id = self.start("帮我看一下网上的资料")
-            done = self.poll(task_id, "done")
+            done = self.poll(task_id, "answered")
+        self.assertEqual(done["status_label"], "已回答")
         self.assertTrue(any("不在本次任务" in (item.get("summary") or "") for item in done["events"]))
 
     def test_followup_stays_on_the_same_task(self):
@@ -312,25 +387,235 @@ class NativeLoopTests(AgentCase):
         task_id = self.start("读取 notes.txt 写一份报告")
         self.poll(task_id, "awaiting_confirmation")
         self.confirm(task_id, approved=True)
-        self.poll(task_id, "done")
+        self.poll(task_id, "delivered")
         response = self.client.post(
             f"/api/tasks/{task_id}/followup",
             json={"message": "把标题改成修订版", "model": "glm-4", "api_key": API_KEY, "base_url": self.gateway.base_url},
         )
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         self.assertEqual(response.get_json()["task"]["id"], task_id)
-        self.poll(task_id, "awaiting_confirmation")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(waiting["status_label"], "等待你确认写入")
+        self.assertNotEqual(waiting["status_label"], "已交付")
         self.confirm(task_id, approved=True)
-        done = self.poll(task_id, "done")
+        done = self.poll(task_id, "delivered")
+        self.assertEqual(done["status_label"], "已交付")
         self.assertEqual(done["turns"], 2)
         self.assertEqual(done["model"], "glm-4")
-        self.assertEqual((self.workspace / "报告.md").read_text(encoding="utf-8"), "# 修订版\n\n改过了\n")
+        self.assertEqual((self.workspace / "报告.md").read_bytes(), "# 修订版\n\n改过了\n".encode("utf-8"))
         listed = self.client.get("/api/tasks").get_json()["tasks"]
         self.assertEqual([item["id"] for item in listed], [task_id])
         history = json.dumps(self.gateway.requests[-1]["messages"], ensure_ascii=False)
         self.assertIn("读取 notes.txt 写一份报告", history)
         self.assertIn("把标题改成修订版", history)
         self.assertIn(FACT, history)
+
+    def test_confirmed_save_matches_full_preview(self):
+        raw = ("甲" * 2500) + "\r\n结尾UNIQUE\r\n"
+        normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+        self.assertGreater(len(normalized), 2000)
+        self.assertNotEqual(raw, normalized)
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "子目录/纪要.md", "content": raw})]),
+            completion(content="已保存。"),
+        ]
+        task_id = self.start("写一份比较长的纪要")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        pending = waiting["pending_write"]
+        self.assertEqual(pending["content"], normalized)
+        self.assertEqual(pending["preview"], normalized)
+        self.assertNotIn("\r", pending["content"])
+        self.assertFalse(pending["truncated"])
+        self.assertEqual(pending["chars"], len(normalized))
+        listed = {item["path"]: item["action"] for item in pending["files"]}
+        self.assertEqual(listed["子目录/纪要.md"], "create")
+        self.assertEqual(listed["子目录/纪要.docx"], "create")
+        self.assertTrue(any(item.get("optional") and item["path"] == "子目录/纪要.docx" for item in pending["files"]))
+        self.assertEqual(waiting["status_label"], "等待你确认写入")
+        self.confirm(task_id, approved=True, also_docx=False)
+        done = self.poll(task_id, "delivered")
+        self.assertEqual(done["status_label"], "已交付")
+        saved = (self.workspace / "子目录" / "纪要.md").read_bytes()
+        self.assertEqual(saved, normalized.encode("utf-8"))
+        self.assertEqual(saved.decode("utf-8"), pending["content"])
+        self.assertFalse((self.workspace / "子目录" / "纪要.docx").exists())
+
+    def test_status_is_answered_when_nothing_is_written(self):
+        self.gateway.script = [completion(content="只回答这个问题，不写文件。")]
+        task_id = self.start("今天需要写文件吗")
+        done = self.poll(task_id, "answered")
+        self.assertEqual(done["status_label"], "已回答")
+        self.assertEqual(done["deliverables"], [])
+        self.assertNotEqual(done["status"], "delivered")
+
+    def test_second_followup_is_rejected_while_one_is_running(self):
+        self.gateway.script = [completion(content="先回答。")]
+        task_id = self.start("先做一件小事")
+        self.poll(task_id, "answered")
+        self.gateway.release.clear()
+        self.gateway.entered.clear()
+        self.gateway.script = [completion(content="追问的回复。")]
+        first = self.client.post(
+            f"/api/tasks/{task_id}/followup",
+            json={"message": "第一句追问", "api_key": API_KEY, "base_url": self.gateway.base_url},
+        )
+        self.assertEqual(first.status_code, 200, first.get_data(as_text=True))
+        self.assertTrue(self.gateway.entered.wait(3))
+        second = self.client.post(
+            f"/api/tasks/{task_id}/followup",
+            json={"message": "第二句追问", "api_key": API_KEY, "base_url": self.gateway.base_url},
+        )
+        self.assertEqual(second.status_code, 409, second.get_data(as_text=True))
+        self.assertIn("没有开始", second.get_json()["error"])
+        self.assertIn("取消", second.get_json()["error"])
+        midway = self.client.get(f"/api/tasks/{task_id}").get_json()["task"]
+        self.assertEqual(
+            [item.get("content") for item in midway["events"] if item["kind"] == "user"],
+            ["先做一件小事", "第一句追问"],
+        )
+        calls_while_busy = len(self.gateway.requests)
+        self.gateway.release.set()
+        done = self.poll(task_id, "answered")
+        self.assertEqual(done["turns"], 2)
+        self.assertEqual(done["status_label"], "已回答")
+        self.assertIn("追问的回复。", [item.get("content") for item in done["events"] if item["kind"] == "assistant"])
+        self.assertNotIn("第二句追问", [item.get("content") for item in done["events"] if item["kind"] == "user"])
+        self.assertEqual(len(self.gateway.requests), calls_while_busy)
+
+    def test_cancel_while_waiting_does_not_write(self):
+        content = "# 不该保存\n\n正文\n"
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "会议纪要.md", "content": content})]),
+            completion(content="这句不应该再被请求。"),
+        ]
+        task_id = self.start("写一份纪要")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(waiting["pending_write"]["content"], content)
+        early = self.client.post(
+            f"/api/tasks/{task_id}/followup",
+            json={"message": "先别写，我还有一句", "api_key": API_KEY, "base_url": self.gateway.base_url},
+        )
+        self.assertEqual(early.status_code, 409, early.get_data(as_text=True))
+        self.assertIn("确认", early.get_json()["error"])
+        self.assertEqual(self.client.get(f"/api/tasks/{task_id}").get_json()["task"]["status"], "awaiting_confirmation")
+        calls_before = len(self.gateway.requests)
+        response = self.client.post(f"/api/tasks/{task_id}/cancel", json={})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual(response.get_json()["task"]["status_label"], "已取消")
+        done = self.poll(task_id, "cancelled")
+        self.assertEqual(done["status_label"], "已取消")
+        self.assertNotEqual(done["status_label"], "已交付")
+        self.assertEqual(done["deliverables"], [])
+        self.assertFalse((self.workspace / "会议纪要.md").exists())
+        self.assertEqual(len(self.gateway.requests), calls_before)
+        self.assertTrue(any("已取消" in (item.get("summary") or "") for item in done["events"]))
+        again = self.client.post(f"/api/tasks/{task_id}/cancel", json={})
+        self.assertEqual(again.status_code, 409, again.get_data(as_text=True))
+        self.assertFalse((self.workspace / "会议纪要.md").exists())
+
+    def test_cancel_during_run_does_not_write(self):
+        self.gateway.script = [completion(content="先回答。")]
+        task_id = self.start("先问一句")
+        self.poll(task_id, "answered")
+        self.gateway.release.clear()
+        self.gateway.entered.clear()
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "迟到.md", "content": "# 不该出现\n"})]),
+            completion(content="写了。"),
+        ]
+        follow = self.client.post(
+            f"/api/tasks/{task_id}/followup",
+            json={"message": "现在把文件写出来", "api_key": API_KEY, "base_url": self.gateway.base_url},
+        )
+        self.assertEqual(follow.status_code, 200, follow.get_data(as_text=True))
+        self.assertTrue(self.gateway.entered.wait(3))
+        cancelled = self.client.post(f"/api/tasks/{task_id}/cancel", json={})
+        self.assertEqual(cancelled.status_code, 200, cancelled.get_data(as_text=True))
+        self.gateway.release.set()
+        done = self.poll(task_id, "cancelled")
+        self.assertEqual(done["status_label"], "已取消")
+        self.assertFalse((self.workspace / "迟到.md").exists())
+        self.assertEqual(done["deliverables"], [])
+        self.assertNotIn("写了。", [item.get("content") for item in done["events"] if item["kind"] == "assistant"])
+
+    def test_demo_read_minutes_confirm_download_followup(self):
+        sample_path = ROOT / "workspace" / "示例-会议记录.txt"
+        sample = sample_path.read_text(encoding="utf-8")
+        self.assertIn("周四中午前", sample)
+        (self.workspace / "示例-会议记录.txt").write_text(sample, encoding="utf-8", newline="\n")
+        minutes = (
+            "# 会议纪要\n\n"
+            "读者：客户运维负责人。\n\n"
+            "## 现象\n\n"
+            "上月专线工单平均处理时长 6.4 小时，目标是 4 小时。计费话单里仍有少量负金额，集中在漫游出访。\n\n"
+            "## 下一步\n\n"
+            "周四中午前交出超时工单清单。负金额只抽样核对，不写客户号码。\n"
+        )
+        revised = (
+            "# 会议纪要\n\n"
+            "读者：客户运维负责人。\n\n"
+            "## 现象\n\n"
+            "上月专线工单平均处理时长 6.4 小时，目标是 4 小时。\n\n"
+            "## 约定\n\n"
+            "- 周四中午前交出超时工单清单。\n"
+            "- 负金额只抽样核对，不写客户号码。\n"
+            "- 说明不写内部系统名。\n"
+        )
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_plan", "set_plan", {"steps": ["读取会议记录", "整理成一页纪要", "等确认后保存"]})]),
+            completion(tool_calls=[tool_call("call_read", "read_file", {"path": "示例-会议记录.txt"})]),
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "会议纪要.md", "content": minutes})]),
+            completion(content="纪要已写入 会议纪要.md。"),
+            completion(tool_calls=[tool_call("call_revise", "write_file", {"path": "会议纪要.md", "content": revised})]),
+            completion(content="已把约定单独写成一节。"),
+        ]
+        task_id = self.start(
+            "读工作区里的示例-会议记录.txt，整理成一份给客户运维负责人的一页说明，保存为会议纪要.md。"
+            "不要写内部系统名，也不要编造记录里没有的数字。"
+        )
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(waiting["plan"], ["读取会议记录", "整理成一页纪要", "等确认后保存"])
+        self.assertEqual(waiting["status_label"], "等待你确认写入")
+        self.assertNotEqual(waiting["status_label"], "已交付")
+        pending = waiting["pending_write"]
+        self.assertEqual(pending["content"], minutes)
+        self.assertEqual(pending["preview"], minutes)
+        self.assertEqual(
+            {item["path"]: item["action"] for item in pending["files"] if not item.get("optional")},
+            {"会议纪要.md": "create"},
+        )
+        self.assertFalse((self.workspace / "会议纪要.md").exists())
+        self.assertIn("周四中午前", json.dumps(self.gateway.requests, ensure_ascii=False))
+        self.confirm(task_id, approved=True, also_docx=False)
+        saved = self.poll(task_id, "delivered")
+        self.assertEqual(saved["status_label"], "已交付")
+        self.assertEqual((self.workspace / "会议纪要.md").read_bytes(), minutes.encode("utf-8"))
+        downloaded = self.client.get(f"/api/tasks/{task_id}/download/会议纪要.md")
+        self.assertEqual(downloaded.status_code, 200)
+        self.assertEqual(downloaded.data, minutes.encode("utf-8"))
+
+        follow = self.client.post(
+            f"/api/tasks/{task_id}/followup",
+            json={"message": "把约定单独写成一节", "api_key": API_KEY, "base_url": self.gateway.base_url},
+        )
+        self.assertEqual(follow.status_code, 200, follow.get_data(as_text=True))
+        waiting_again = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(waiting_again["status_label"], "等待你确认写入")
+        pending_again = waiting_again["pending_write"]
+        self.assertEqual(pending_again["content"], revised)
+        self.assertEqual(
+            {item["path"]: item["action"] for item in pending_again["files"] if not item.get("optional")},
+            {"会议纪要.md": "overwrite"},
+        )
+        self.assertEqual((self.workspace / "会议纪要.md").read_bytes(), minutes.encode("utf-8"))
+        self.confirm(task_id, approved=True, also_docx=False)
+        revised_done = self.poll(task_id, "delivered")
+        self.assertEqual(revised_done["status_label"], "已交付")
+        self.assertEqual((self.workspace / "会议纪要.md").read_bytes(), revised.encode("utf-8"))
+        downloaded_again = self.client.get(f"/api/tasks/{task_id}/download/会议纪要.md")
+        self.assertEqual(downloaded_again.status_code, 200)
+        self.assertEqual(downloaded_again.data, revised.encode("utf-8"))
+        self.assertIn("## 约定", revised_done["preview"]["content"])
 
 
 class FallbackTests(AgentCase):
@@ -348,8 +633,9 @@ class FallbackTests(AgentCase):
         task_id = self.start("读 notes.txt，写成纪要.md")
         self.poll(task_id, "awaiting_confirmation")
         self.confirm(task_id, approved=True)
-        done = self.poll(task_id, "done")
-        self.assertEqual((self.workspace / "纪要.md").read_text(encoding="utf-8"), report)
+        done = self.poll(task_id, "delivered")
+        self.assertEqual(done["status_label"], "已交付")
+        self.assertEqual((self.workspace / "纪要.md").read_bytes(), report.encode("utf-8"))
         self.assertTrue(any(item.get("content") == "纪要已经写好" for item in done["events"]))
         blob = json.dumps(self.gateway.requests, ensure_ascii=False)
         self.assertIn("工具 read_file 的结果", blob)
@@ -364,7 +650,10 @@ class FallbackTests(AgentCase):
             completion(content=json.dumps({"final": "没有文件要写。"}, ensure_ascii=False)),
         ]
         task_id = self.start("先给个计划就行")
-        done = self.poll(task_id, "done")
+        done = self.poll(task_id, "answered")
+        self.assertEqual(done["status_label"], "已回答")
+        self.assertNotEqual(done["status_label"], "已交付")
+        self.assertEqual(done["deliverables"], [])
         self.assertEqual(done["plan"], ["只列步骤", "直接说明"])
         self.assertTrue(any("JSON" in (item.get("summary") or "") for item in done["events"]))
         self.assertIn("tools", self.gateway.requests[0])
@@ -425,7 +714,7 @@ class ToolTests(unittest.TestCase):
         self.workspace.mkdir(exist_ok=True)
 
     def tearDown(self):
-        self.tmp.cleanup()
+        cleanup_tmpdir(self.tmp)
 
     def test_read_write_and_escape(self):
         secret = self.workspace.parent / "secret-not-in-workspace.txt"
@@ -445,6 +734,20 @@ class ToolTests(unittest.TestCase):
         self.assertNotIn(".env", listing)
         text = tools.read_file(self.workspace, "子目录/说明.md")
         self.assertIn("# 说明", text)
+        self.assertNotIn("\\", tools.list_files(self.workspace))
+
+    def test_backslash_utf8_and_exact_bytes(self):
+        tools.write_file(self.workspace, "子目录\\说明.md", "甲\n乙\n")
+        listing = tools.list_files(self.workspace)
+        self.assertIn("子目录/说明.md", listing)
+        self.assertNotIn("\\", listing)
+        saved = self.workspace / "子目录" / "说明.md"
+        self.assertEqual(saved.read_bytes(), "甲\n乙\n".encode("utf-8"))
+        text = tools.read_file(self.workspace, "子目录\\说明.md")
+        self.assertIn("甲", text)
+        crlf = "第一行\r\n第二行\n"
+        tools.write_file(self.workspace, "原文.md", crlf)
+        self.assertEqual((self.workspace / "原文.md").read_bytes(), crlf.encode("utf-8"))
 
     def test_private_and_unlisted_urls(self):
         def explode(*_args, **_kwargs):
@@ -527,21 +830,40 @@ class ParserTests(unittest.TestCase):
 class ProjectFileTests(unittest.TestCase):
     def test_page_lists_models_and_confirm(self):
         folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
+        self.addCleanup(lambda: cleanup_tmpdir(folder))
         flask = app_module.create_app(folder.name)
         client = flask.test_client()
         page = client.get("/")
+        script = client.get("/static/app.js")
+        self.addCleanup(page.close)
+        self.addCleanup(script.close)
         self.assertEqual(page.status_code, 200)
         html = page.get_data(as_text=True)
-        for phrase in ("办公助手", "deepseek-flash", "glm-4", "规划", "执行", "交付", "确认写入", "继续问这件事"):
+        for phrase in ("办公助手", "deepseek-flash", "glm-4", "规划", "执行", "交付", "确认写入", "继续问这件事", "取消任务"):
             self.assertIn(phrase, html)
-        script = client.get("/static/app.js")
         self.assertEqual(script.status_code, 200)
-        self.assertIn("awaiting_confirmation", script.get_data(as_text=True))
+        script_text = script.get_data(as_text=True)
+        self.assertIn("awaiting_confirmation", script_text)
+        for phrase in ("已交付", "已回答", "未生成文件", "/cancel"):
+            self.assertIn(phrase, script_text)
 
     def test_readme_bat_and_no_secrets(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        for phrase in ("New API", "deepseek-flash", "glm-4", "python app.py", "wslc start new-api", ".venv"):
+        for phrase in (
+            "New API",
+            "deepseek-flash",
+            "glm-4",
+            "python app.py",
+            "wslc start new-api",
+            ".venv",
+            "示例-会议记录.txt",
+            "确认写入",
+            "已交付",
+            "已回答",
+            "未生成文件",
+            "取消任务",
+            "把约定单独写成一节",
+        ):
             self.assertIn(phrase, readme)
         self.assertNotRegex(readme, r"sk-[A-Za-z0-9]{20,}")
         raw = (ROOT / "启动办公助手.bat").read_bytes()

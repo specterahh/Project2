@@ -23,6 +23,8 @@ let activeId = null;
 let watchToken = 0;
 let confirming = false;
 let confirmPath = "";
+let followupBusy = false;
+let cancelling = false;
 
 const taskInput = $("task");
 const modelSelect = $("model");
@@ -119,11 +121,20 @@ async function startTask() {
   }
 }
 
+function setFollowupNote(text) {
+  const note = $("followup-note");
+  note.hidden = !text;
+  note.textContent = text || "";
+}
+
 async function sendFollowup() {
+  if (followupBusy || !activeId) return;
   const text = $("followup").value.trim();
-  if (!text || !activeId) return;
+  if (!text) return;
+  followupBusy = true;
   saveSettings();
   hideBanner();
+  setFollowupNote("");
   $("send-followup").disabled = true;
   try {
     await getJSON("/api/tasks/" + activeId + "/followup", {
@@ -135,8 +146,30 @@ async function sendFollowup() {
     watch(activeId);
     refreshList();
   } catch (err) {
-    showBanner(ERROR_TITLE[err.code] || "追问没有发出去", err.message, err.hint);
+    if (err.status === 409) setFollowupNote(err.message);
+    else showBanner(ERROR_TITLE[err.code] || "追问没有发出去", err.message, err.hint);
     $("send-followup").disabled = false;
+  } finally {
+    followupBusy = false;
+  }
+}
+
+async function cancelTask() {
+  if (!activeId || cancelling) return;
+  cancelling = true;
+  $("cancel").disabled = true;
+  $("cancel-confirm").disabled = true;
+  setFollowupNote("");
+  try {
+    await getJSON("/api/tasks/" + activeId + "/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+  } catch (err) {
+    if (err.status !== 409) showBanner("没有取消", err.message);
+  } finally {
+    cancelling = false;
   }
 }
 
@@ -160,6 +193,7 @@ async function decide(approved) {
 
 function selectTask(id) {
   activeId = id;
+  setFollowupNote("");
   $("empty").hidden = true;
   $("work").hidden = false;
   watch(id);
@@ -168,6 +202,7 @@ function selectTask(id) {
 
 async function watch(id) {
   const token = ++watchToken;
+  let seen = "";
   while (token === watchToken && activeId === id) {
     let data;
     try {
@@ -178,10 +213,16 @@ async function watch(id) {
     }
     if (token !== watchToken) return;
     render(data.task);
-    if (data.task.status !== "running" && data.task.status !== "awaiting_confirmation") {
-      refreshList();
-      return;
+    const marker = [data.task.status, data.task.phase, data.task.status_label, data.task.turns].join("|");
+    if (marker !== seen) {
+      seen = marker;
+      await refreshList();
+      if (token !== watchToken) return;
     }
+    const stillBusy = data.task.status === "running"
+      || data.task.status === "awaiting_confirmation"
+      || data.task.inflight;
+    if (!stillBusy) return;
     await sleep(400);
   }
 }
@@ -199,14 +240,23 @@ function render(task) {
   paintFiles(task);
   paintPreview(task.preview);
   const busy = task.status === "running" || task.status === "awaiting_confirmation";
-  $("send-followup").disabled = busy;
+  $("send-followup").disabled = busy || !!task.inflight || followupBusy;
+  $("cancel").hidden = !busy;
+  if (!cancelling) {
+    $("cancel").disabled = false;
+    $("cancel-confirm").disabled = false;
+  }
   if (task.error) showBanner(ERROR_TITLE[task.error.code] || "出错了", task.error.message, task.error.hint);
   else hideBanner();
 }
 
 function statusLabel(task) {
+  if (task.status_label) return task.status_label;
   if (task.status === "awaiting_confirmation") return "等待你确认写入";
-  if (task.status === "done") return "已交付";
+  if (task.status === "delivered") return "已交付";
+  if (task.status === "answered") return "已回答";
+  if (task.status === "no_file") return "未生成文件";
+  if (task.status === "cancelled") return "已取消";
   if (task.status === "error") return "出错了";
   if (task.phase === "acting") return "正在执行";
   if (task.phase === "delivering") return "正在整理交付";
@@ -214,19 +264,24 @@ function statusLabel(task) {
 }
 
 function statusClass(task) {
-  if (task.status === "done") return " is-done";
+  if (task.status === "delivered") return " is-done";
   if (task.status === "error") return " is-error";
   if (task.status === "awaiting_confirmation") return " is-wait";
-  return " is-live";
+  if (task.status === "running") return " is-live";
+  return " is-quiet";
 }
 
 function paintPhases(task) {
   const order = ["planning", "acting", "delivering"];
   const current = Math.max(0, order.indexOf(task.phase));
+  const live = task.status === "running" || task.status === "awaiting_confirmation";
   document.querySelectorAll("#phases li").forEach((item, index) => {
-    const done = task.status === "done" || index < current;
+    let done = false;
+    if (task.status === "delivered") done = true;
+    else if (task.status === "answered" || task.status === "no_file") done = index < 2;
+    else if (live) done = index < current;
     item.classList.toggle("is-done", done);
-    item.classList.toggle("is-current", index === current && task.status !== "done");
+    item.classList.toggle("is-current", live && index === current);
   });
 }
 
@@ -272,7 +327,7 @@ function paintTimeline(events) {
 function eventTitle(event) {
   if (event.kind === "user") return "任务";
   if (event.kind === "assistant") return "说明";
-  if (event.kind === "note") return "接口";
+  if (event.kind === "note") return (event.summary || "").includes("取消") ? "取消" : "接口";
   if (event.kind === "error") return "出错";
   if (event.kind === "tool") return TOOL_LABEL[event.name] || event.name || "工具";
   return "记录";
@@ -293,19 +348,44 @@ function paintConfirm(task) {
     return;
   }
   box.hidden = false;
-  $("confirm-title").textContent = pending.overwrite ? "这个文件已经有了，写入会覆盖" : "即将新建文件";
-  $("confirm-path").textContent = pending.path;
-  const tail = pending.truncated ? "，预览只显示前面一段" : "";
-  $("confirm-meta").textContent = pending.chars + " 字" + tail + "。先不写的话，文件保持原样，助手会继续往下说。";
-  $("confirm-preview").textContent = pending.preview || "";
+  const files = Array.isArray(pending.files) ? pending.files : [];
+  const creates = files.filter((file) => file.action !== "overwrite");
+  const overwrites = files.filter((file) => file.action === "overwrite");
+  const fileBox = $("confirm-files");
+  fileBox.replaceChildren();
+  appendFileGroup(fileBox, "新建", creates);
+  appendFileGroup(fileBox, "覆盖", overwrites);
+  $("confirm-title").textContent = overwrites.length
+    ? "写入前确认，下面有文件会被覆盖"
+    : "写入前确认，下面的文件都会新建";
+  const full = pending.content != null ? pending.content : (pending.preview || "");
+  const chars = pending.chars != null ? pending.chars : full.length;
+  $("confirm-meta").textContent = "共 " + chars + " 字。下面是将要保存的全文，确认后按这份写入，不会重新生成。先不写的话，文件保持原样。";
+  $("confirm-preview").textContent = full;
+  const optional = files.some((file) => file.optional);
+  $("docx-toggle").hidden = !optional;
   if (confirmPath !== pending.path) {
-    confirmPath = pending.path;
+    confirmPath = pending.path || "";
     $("also-docx").checked = !!pending.also_docx;
   }
   if (!confirming) {
     $("approve").disabled = false;
     $("reject").disabled = false;
   }
+}
+
+function appendFileGroup(parent, title, files) {
+  if (!files.length) return;
+  const head = document.createElement("p");
+  head.className = "file-group";
+  head.textContent = title;
+  parent.appendChild(head);
+  files.forEach((file) => {
+    const line = document.createElement("p");
+    line.className = "path";
+    line.textContent = file.optional ? file.path + "（勾选导出 Word 才写入）" : file.path;
+    parent.appendChild(line);
+  });
 }
 
 function paintFiles(task) {
@@ -432,7 +512,7 @@ async function refreshList() {
     const name = document.createElement("span");
     name.textContent = task.title;
     const meta = document.createElement("small");
-    meta.textContent = task.created_at + " · " + listStatus(task.status) + " · " + task.model;
+    meta.textContent = task.created_at + " · " + listStatus(task) + " · " + task.model;
     button.append(name, meta);
     button.onclick = () => selectTask(task.id);
     box.appendChild(button);
@@ -440,10 +520,14 @@ async function refreshList() {
   return tasks;
 }
 
-function listStatus(status) {
-  if (status === "done") return "已完成";
-  if (status === "error") return "出错";
-  if (status === "awaiting_confirmation") return "待确认";
+function listStatus(task) {
+  if (task.status_label) return task.status_label;
+  if (task.status === "delivered") return "已交付";
+  if (task.status === "answered") return "已回答";
+  if (task.status === "no_file") return "未生成文件";
+  if (task.status === "cancelled") return "已取消";
+  if (task.status === "error") return "出错";
+  if (task.status === "awaiting_confirmation") return "待确认";
   return "进行中";
 }
 
@@ -477,6 +561,8 @@ $("example").onclick = () => { taskInput.value = EXAMPLE; taskInput.focus(); };
 $("send-followup").onclick = sendFollowup;
 $("approve").onclick = () => decide(true);
 $("reject").onclick = () => decide(false);
+$("cancel").onclick = cancelTask;
+$("cancel-confirm").onclick = cancelTask;
 $("toggle-key").onclick = () => {
   const showing = keyInput.type === "text";
   keyInput.type = showing ? "password" : "text";
