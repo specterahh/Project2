@@ -20,11 +20,13 @@ const ERROR_TITLE = {
 const $ = (id) => document.getElementById(id);
 
 let activeId = null;
+let activeTask = null;
 let watchToken = 0;
 let confirming = false;
 let confirmPath = "";
 let followupBusy = false;
 let cancelling = false;
+let workspaceSaving = false;
 
 const taskInput = $("task");
 const modelSelect = $("model");
@@ -60,7 +62,7 @@ async function boot() {
     const config = await getJSON("/api/config");
     if (!baseInput.value.trim()) baseInput.value = config.base_url;
     if (!localStorage.getItem("workbuddy.model") && config.model) modelSelect.value = config.model;
-    $("workspace").textContent = "工作区 " + config.workspace;
+    applyWorkspace(config);
     if (config.has_env_key) {
       $("key-hint").textContent = "本机已经配置了 NEWAPI_API_KEY。输入框留空就用那一把；填了则以输入框为准。密钥不会写进仓库。";
     }
@@ -87,6 +89,89 @@ async function getJSON(url, options) {
     throw error;
   }
   return data;
+}
+
+function setWorkspaceNote(text, isError) {
+  const note = $("workspace-note");
+  note.textContent = text || "";
+  note.classList.toggle("is-error", !!isError);
+}
+
+function defaultWorkspaceNote(config) {
+  const tail = "读取、写入、确认、下载和追问都用这个文件夹。关掉窗口后选择还在，任务记录不会留下。";
+  if (config.workspace_is_default) return "当前是默认文件夹。" + tail;
+  return "当前是已保存的文件夹。" + tail;
+}
+
+function applyWorkspace(config, note) {
+  const path = config.workspace || "";
+  $("workspace-header").textContent = path ? "工作区 " + path : "工作区";
+  $("workspace-path").value = path;
+  if (config.workspace_warning) setWorkspaceNote(config.workspace_warning, true);
+  else if (note) setWorkspaceNote(note, false);
+  else setWorkspaceNote(defaultWorkspaceNote(config), false);
+}
+
+function workspaceButtonsLocked(task) {
+  if (workspaceSaving) return true;
+  if (!task) return false;
+  return task.status === "running" || task.status === "awaiting_confirmation" || !!task.inflight;
+}
+
+function paintWorkspaceLock(task) {
+  const locked = workspaceButtonsLocked(task);
+  ["workspace-save", "workspace-browse", "workspace-reset", "workspace-path"].forEach((id) => {
+    const node = $(id);
+    if (node) node.disabled = locked;
+  });
+}
+
+async function saveWorkspace(body) {
+  if (workspaceSaving) return;
+  workspaceSaving = true;
+  paintWorkspaceLock(activeTask);
+  try {
+    const data = await getJSON("/api/workspace", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    applyWorkspace(
+      data,
+      body.reset
+        ? "已恢复默认文件夹。重启之后还是这个。"
+        : "已改用这个文件夹。读取、写入、确认、下载和追问都会用它。重启之后还在。",
+    );
+  } catch (err) {
+    setWorkspaceNote(err.message, true);
+  } finally {
+    workspaceSaving = false;
+    paintWorkspaceLock(activeTask);
+  }
+}
+
+async function browseWorkspace() {
+  if (workspaceSaving) return;
+  workspaceSaving = true;
+  paintWorkspaceLock(activeTask);
+  try {
+    const data = await getJSON("/api/workspace/browse", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (data.cancelled || !data.path) {
+      setWorkspaceNote("没有选择文件夹。可以在上面直接填路径。", false);
+      return;
+    }
+    $("workspace-path").value = data.path;
+    setWorkspaceNote("已填入选中的文件夹。点保存路径后才会改。", false);
+  } catch (err) {
+    setWorkspaceNote(err.message, true);
+  } finally {
+    workspaceSaving = false;
+    paintWorkspaceLock(activeTask);
+  }
 }
 
 function connectionBody(extra) {
@@ -228,6 +313,7 @@ async function watch(id) {
 }
 
 function render(task) {
+  activeTask = task;
   $("task-title").textContent = task.title || "任务";
   const status = $("task-status");
   const label = statusLabel(task);
@@ -248,6 +334,7 @@ function render(task) {
   }
   if (task.error) showBanner(ERROR_TITLE[task.error.code] || "出错了", task.error.message, task.error.hint);
   else hideBanner();
+  paintWorkspaceLock(task);
 }
 
 function statusLabel(task) {
@@ -360,7 +447,8 @@ function paintConfirm(task) {
     : "写入前确认，下面的文件都会新建";
   const full = pending.content != null ? pending.content : (pending.preview || "");
   const chars = pending.chars != null ? pending.chars : full.length;
-  $("confirm-meta").textContent = "共 " + chars + " 字。下面是将要保存的全文，确认后按这份写入，不会重新生成。先不写的话，文件保持原样。";
+  const where = pending.workspace ? "工作区：" + pending.workspace + "。" : "";
+  $("confirm-meta").textContent = where + "共 " + chars + " 字。下面是将要保存的全文，确认后按这份写入，不会重新生成。先不写的话，文件保持原样。";
   $("confirm-preview").textContent = full;
   const optional = files.some((file) => file.optional);
   $("docx-toggle").hidden = !optional;
@@ -556,6 +644,15 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+$("workspace-save").onclick = () => saveWorkspace({ path: $("workspace-path").value });
+$("workspace-reset").onclick = () => saveWorkspace({ reset: true });
+$("workspace-browse").onclick = browseWorkspace;
+$("workspace-path").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    saveWorkspace({ path: $("workspace-path").value });
+  }
+});
 $("start").onclick = startTask;
 $("example").onclick = () => { taskInput.value = EXAMPLE; taskInput.focus(); };
 $("send-followup").onclick = sendFollowup;

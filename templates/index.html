@@ -9,11 +9,8 @@
 </head>
 <body>
 <header class="top">
-  <div>
-    <p class="brand">办公助手</p>
-    <p class="brand-sub">东方国信 · 实习演示</p>
-  </div>
-  <p class="workspace" id="workspace">工作区</p>
+  <p class="brand">办公助手</p>
+  <p class="workspace-path" id="workspace-header">工作区</p>
 </header>
 
 <div class="shell">
@@ -32,6 +29,18 @@
       <button type="button" class="ghost" id="example">填入示例</button>
     </div>
     <p class="hint">要引用网页，把 https 链接写进任务。没有搜索，也不会顺着页面继续抓。</p>
+
+    <section class="workspace-box">
+      <h2>工作区</h2>
+      <label for="workspace-path">文件夹路径</label>
+      <input id="workspace-path" spellcheck="false" autocomplete="off" placeholder="例如 D:\实习\材料">
+      <p class="hint" id="workspace-note"></p>
+      <div class="row">
+        <button type="button" class="primary" id="workspace-save">保存路径</button>
+        <button type="button" class="ghost" id="workspace-browse">选择文件夹</button>
+        <button type="button" class="ghost" id="workspace-reset">恢复默认</button>
+      </div>
+    </section>
 
     <details class="conn" open>
       <summary>连接</summary>

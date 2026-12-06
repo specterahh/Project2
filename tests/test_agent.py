@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import shutil
 import socket
 import sys
 import tempfile
@@ -20,7 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import app as app_module
+import launcher
 import tools
+import workspace_config
 from agent_loop import parse_tool_payload
 
 API_KEY = "sk-test-key"
@@ -617,6 +621,159 @@ class NativeLoopTests(AgentCase):
         self.assertEqual(downloaded_again.data, revised.encode("utf-8"))
         self.assertIn("## 约定", revised_done["preview"]["content"])
 
+    def test_workspace_change_rejected_while_waiting(self):
+        content = "# 保持\n\n甲\n"
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "会议纪要.md", "content": content})]),
+            completion(content="写好了。"),
+        ]
+        task_id = self.start("写纪要")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(waiting["pending_write"]["content"], content)
+        other = self.workspace / "elsewhere"
+        response = self.client.post("/api/workspace", json={"path": str(other)})
+        self.assertEqual(response.status_code, 409, response.get_data(as_text=True))
+        self.assertIn("没有改", response.get_json()["error"])
+        self.assertFalse(other.exists())
+        current = self.client.get("/api/workspace").get_json()
+        self.assertEqual(Path(current["workspace"]), self.workspace.resolve())
+        self.confirm(task_id, approved=True, also_docx=False)
+        done = self.poll(task_id, "delivered")
+        self.assertEqual(done["status_label"], "已交付")
+        self.assertEqual((self.workspace / "会议纪要.md").read_bytes(), content.encode("utf-8"))
+        self.assertEqual(done["preview"]["content"], content)
+        saved = self.client.get(f"/api/tasks/{task_id}/download/会议纪要.md")
+        self.assertEqual(saved.data, content.encode("utf-8"))
+
+    def test_workspace_change_rejected_while_running(self):
+        self.gateway.script = [completion(content="先回答。")]
+        task_id = self.start("先问一句")
+        self.poll(task_id, "answered")
+        self.gateway.release.clear()
+        self.gateway.entered.clear()
+        self.gateway.script = [completion(content="还在说。")]
+        follow = self.client.post(
+            f"/api/tasks/{task_id}/followup",
+            json={"message": "继续说", "api_key": API_KEY, "base_url": self.gateway.base_url},
+        )
+        self.assertEqual(follow.status_code, 200, follow.get_data(as_text=True))
+        self.assertTrue(self.gateway.entered.wait(3))
+        other = self.workspace / "running-elsewhere"
+        response = self.client.post("/api/workspace", json={"path": str(other)})
+        self.assertEqual(response.status_code, 409, response.get_data(as_text=True))
+        self.assertFalse(other.exists())
+        self.gateway.release.set()
+        done = self.poll(task_id, "answered")
+        self.assertEqual(done["status_label"], "已回答")
+
+    def test_confirmed_write_stays_in_the_folder_that_was_shown(self):
+        content = "甲\n乙\n"
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "落点.md", "content": content})]),
+            completion(content="已保存。"),
+        ]
+        task_id = self.start("写一份短纪要")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        shown = Path(waiting["pending_write"]["workspace"])
+        self.assertEqual(shown, self.workspace.resolve())
+        self.assertEqual(waiting["pending_write"]["content"], content)
+        other = self.workspace / "sneaky"
+        other.mkdir()
+        self.flask.config["WORKSPACE_STATE"].set(other)
+        self.confirm(task_id, approved=True, also_docx=False)
+        done = self.poll(task_id, "delivered")
+        self.assertEqual(done["status_label"], "已交付")
+        self.assertEqual((shown / "落点.md").read_bytes(), content.encode("utf-8"))
+        self.assertFalse((other / "落点.md").exists())
+        saved = self.client.get(f"/api/tasks/{task_id}/download/落点.md")
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.data, content.encode("utf-8"))
+        self.assertEqual(done["preview"]["content"], content)
+
+    def test_selected_folder_is_used_for_confirm_download_and_followup(self):
+        first = "# 会议纪要\n\n初稿\n"
+        revised = "# 纪要\n\n改过了\n甲\n"
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "会议纪要.md", "content": first})]),
+            completion(content="初稿写好了。"),
+            completion(tool_calls=[tool_call("call_read", "read_file", {"path": "素材.txt"})]),
+            completion(tool_calls=[tool_call("call_write2", "write_file", {"path": "纪要.md", "content": revised})]),
+            completion(content="已改。"),
+        ]
+        task_id = self.start("先写一份会议纪要")
+        self.poll(task_id, "awaiting_confirmation")
+        self.confirm(task_id, approved=True, also_docx=False)
+        self.poll(task_id, "delivered")
+        self.assertEqual((self.workspace / "会议纪要.md").read_bytes(), first.encode("utf-8"))
+
+        chosen = self.workspace / "新工作区"
+        switched = self.client.post("/api/workspace", json={"path": str(chosen)})
+        self.assertEqual(switched.status_code, 200, switched.get_data(as_text=True))
+        self.assertEqual(Path(switched.get_json()["workspace"]), chosen.resolve())
+        (chosen / "素材.txt").write_text(FACT + "\n", encoding="utf-8")
+        (chosen / "纪要.md").write_text("旧纪要\n", encoding="utf-8")
+        downloaded = self.client.get(f"/api/tasks/{task_id}/download/会议纪要.md")
+        self.assertEqual(downloaded.status_code, 200)
+        self.assertEqual(downloaded.data, first.encode("utf-8"))
+
+        follow = self.client.post(
+            f"/api/tasks/{task_id}/followup",
+            json={"message": "读素材.txt，把纪要.md改掉", "api_key": API_KEY, "base_url": self.gateway.base_url},
+        )
+        self.assertEqual(follow.status_code, 200, follow.get_data(as_text=True))
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        pending = waiting["pending_write"]
+        self.assertEqual(pending["content"], revised)
+        self.assertEqual(pending["preview"], revised)
+        self.assertEqual(
+            {item["path"]: item["action"] for item in pending["files"] if not item.get("optional")},
+            {"纪要.md": "overwrite"},
+        )
+        self.assertEqual(Path(pending["workspace"]), chosen.resolve())
+        self.assertEqual((chosen / "纪要.md").read_bytes(), "旧纪要\n".encode("utf-8"))
+        self.assertEqual((self.workspace / "会议纪要.md").read_bytes(), first.encode("utf-8"))
+        self.confirm(task_id, approved=True, also_docx=False)
+        done = self.poll(task_id, "delivered")
+        self.assertEqual(done["status_label"], "已交付")
+        self.assertEqual((chosen / "纪要.md").read_bytes(), revised.encode("utf-8"))
+        self.assertEqual((self.workspace / "会议纪要.md").read_bytes(), first.encode("utf-8"))
+        self.assertFalse((self.workspace / "纪要.md").exists())
+        new_download = self.client.get(f"/api/tasks/{task_id}/download/纪要.md")
+        self.assertEqual(new_download.status_code, 200)
+        self.assertEqual(new_download.data, revised.encode("utf-8"))
+        old_download = self.client.get(f"/api/tasks/{task_id}/download/会议纪要.md")
+        self.assertEqual(old_download.data, first.encode("utf-8"))
+        self.assertIn(FACT, json.dumps(self.gateway.requests, ensure_ascii=False))
+
+    def test_new_folder_creates_when_only_the_old_one_has_the_file(self):
+        (self.workspace / "notes.txt").write_text("旧内容\n", encoding="utf-8")
+        chosen = self.workspace / "新工作区"
+        switched = self.client.post("/api/workspace", json={"path": str(chosen)})
+        self.assertEqual(switched.status_code, 200, switched.get_data(as_text=True))
+        content = "甲\n乙\n"
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "notes.txt", "content": content})]),
+            completion(content="已写入。"),
+        ]
+        task_id = self.start("把 notes.txt 写到当前工作区")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(
+            {item["path"]: item["action"] for item in waiting["pending_write"]["files"] if not item.get("optional")},
+            {"notes.txt": "create"},
+        )
+        self.assertEqual(waiting["pending_write"]["content"], content)
+        self.assertEqual(Path(waiting["pending_write"]["workspace"]), chosen.resolve())
+        self.assertEqual((self.workspace / "notes.txt").read_bytes(), "旧内容\n".encode("utf-8"))
+        self.assertFalse((chosen / "notes.txt").exists())
+        self.confirm(task_id, approved=True, also_docx=False)
+        done = self.poll(task_id, "delivered")
+        self.assertEqual(done["status_label"], "已交付")
+        self.assertEqual((chosen / "notes.txt").read_bytes(), content.encode("utf-8"))
+        self.assertEqual((self.workspace / "notes.txt").read_bytes(), "旧内容\n".encode("utf-8"))
+        saved = self.client.get(f"/api/tasks/{task_id}/download/notes.txt")
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.data, content.encode("utf-8"))
+
 
 class FallbackTests(AgentCase):
     def test_json_tool_request_when_tool_calls_missing(self):
@@ -839,13 +996,19 @@ class ProjectFileTests(unittest.TestCase):
         self.addCleanup(script.close)
         self.assertEqual(page.status_code, 200)
         html = page.get_data(as_text=True)
-        for phrase in ("办公助手", "deepseek-flash", "glm-4", "规划", "执行", "交付", "确认写入", "继续问这件事", "取消任务"):
+        for phrase in ("办公助手", "deepseek-flash", "glm-4", "规划", "执行", "交付", "确认写入", "继续问这件事", "取消任务", "保存路径", "选择文件夹", "恢复默认"):
             self.assertIn(phrase, html)
+        self.assertNotIn("东方国信 · 实习演示", html)
+        self.assertNotIn("brand-sub", html)
         self.assertEqual(script.status_code, 200)
         script_text = script.get_data(as_text=True)
         self.assertIn("awaiting_confirmation", script_text)
-        for phrase in ("已交付", "已回答", "未生成文件", "/cancel"):
+        for phrase in ("已交付", "已回答", "未生成文件", "/cancel", "/api/workspace"):
             self.assertIn(phrase, script_text)
+        self.assertNotIn("东方国信 · 实习演示", script_text)
+        css = (ROOT / "static" / "app.css").read_text(encoding="utf-8")
+        self.assertNotIn("brand-sub", css)
+        self.assertNotIn("东方国信 · 实习演示", css)
 
     def test_readme_bat_and_no_secrets(self):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -884,6 +1047,331 @@ class ProjectFileTests(unittest.TestCase):
                 continue
             blob = path.read_text(encoding="utf-8", errors="ignore")
             self.assertIsNone(pattern.search(blob), str(path))
+
+    def test_windows_packaging_files(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        command = "python -m PyInstaller --noconfirm --clean 办公助手.spec"
+        self.assertIn(command, readme)
+        self.assertIn("打包成exe.bat", readme)
+        self.assertIn("保存路径", readme)
+        self.assertIn("选择文件夹", readme)
+        bat = (ROOT / "打包成exe.bat").read_bytes()
+        self.assertTrue(bat.startswith(b"\xef\xbb\xbf"))
+        self.assertIsNone(re.search(br"(?<!\r)\n", bat))
+        bat_text = bat.decode("utf-8-sig")
+        self.assertIn(command, bat_text)
+        self.assertNotIn("Docker", bat_text)
+        spec = (ROOT / "办公助手.spec").read_text(encoding="utf-8")
+        self.assertIn("templates", spec)
+        self.assertIn("static", spec)
+        self.assertIn("示例-会议记录.txt", spec)
+        self.assertIn("console=True", spec)
+        self.assertNotIn("Docker", spec)
+        launcher_text = (ROOT / "launcher.py").read_text(encoding="utf-8")
+        self.assertNotIn("Docker", launcher_text)
+        self.assertIn("wslc start new-api", launcher_text)
+        gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        for name in ("dist/", "build/", "workspace_setting.json", "*.exe"):
+            self.assertIn(name, gitignore)
+        self.assertFalse((ROOT / "dist").exists())
+        self.assertFalse((ROOT / "build").exists())
+
+
+class WorkspacePathTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+
+    def tearDown(self):
+        cleanup_tmpdir(self.tmp)
+
+    def test_relative_backslash_quotes_and_windows_drive(self):
+        got = workspace_config.parse_workspace_path("子目录\\材料", self.base)
+        self.assertEqual(got, (self.base / "子目录" / "材料").resolve())
+        quoted = workspace_config.parse_workspace_path('"' + str(self.base / "材料") + '"', self.base)
+        self.assertEqual(quoted, (self.base / "材料").resolve())
+        with self.assertRaises(workspace_config.WorkspaceError) as empty:
+            workspace_config.parse_workspace_path("   ", self.base)
+        self.assertIn("填写", str(empty.exception))
+        if os.name == "nt":
+            missing = Path("C:/no-such-parent-workbuddy/材料")
+            with self.assertRaises(workspace_config.WorkspaceError):
+                workspace_config.prepare_workspace(missing, self.base / "app")
+        else:
+            with self.assertRaises(workspace_config.WorkspaceError) as drive:
+                workspace_config.parse_workspace_path("C:\\Users\\实习生\\材料", self.base)
+            self.assertIn("Windows", str(drive.exception))
+
+    def test_prepare_creates_leaf_and_rejects_unusable_paths(self):
+        install = self.base / "app"
+        install.mkdir()
+        parent = self.base / "docs"
+        parent.mkdir()
+        target = parent / "材料"
+        got = workspace_config.prepare_workspace(target, install)
+        self.assertEqual(got, target.resolve())
+        self.assertTrue(target.is_dir())
+        file_path = parent / "a.txt"
+        file_path.write_text("x", encoding="utf-8")
+        with self.assertRaises(workspace_config.WorkspaceError) as not_dir:
+            workspace_config.prepare_workspace(file_path, install)
+        self.assertIn("文件", str(not_dir.exception))
+        missing = self.base / "missing" / "child"
+        with self.assertRaises(workspace_config.WorkspaceError) as no_parent:
+            workspace_config.prepare_workspace(missing, install)
+        self.assertIn("上一级", str(no_parent.exception))
+        self.assertFalse((self.base / "missing").exists())
+        with self.assertRaises(workspace_config.WorkspaceError) as wraps:
+            workspace_config.prepare_workspace(self.base, install)
+        self.assertIn("程序", str(wraps.exception))
+        nested = install / "workspace"
+        self.assertEqual(workspace_config.prepare_workspace(nested, install), nested.resolve())
+
+    def test_setting_roundtrip_keeps_unicode(self):
+        folder = self.base / "会议材料"
+        folder.mkdir()
+        path = self.base / "workspace_setting.json"
+        workspace_config.write_setting(path, folder)
+        raw = path.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertIn("会议材料".encode("utf-8"), raw)
+        saved, error = workspace_config.read_setting(path)
+        self.assertIsNone(error)
+        self.assertEqual(Path(saved), folder.resolve() if os.name != "nt" else Path(str(folder)))
+        self.assertEqual(Path(saved), Path(str(folder)))
+        path.write_text("{", encoding="utf-8")
+        saved, error = workspace_config.read_setting(path)
+        self.assertIsNone(saved)
+        self.assertIn("读不了", error)
+
+
+class WorkspaceApiTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.workspace = self.root / "current"
+        self.workspace.mkdir()
+        self.settings = self.root / "workspace_setting.json"
+        self.flask = app_module.create_app(self.workspace, settings_path=self.settings)
+        self.client = TrackingClient(self.flask.test_client())
+
+    def tearDown(self):
+        self.client.close()
+        cleanup_tmpdir(self.tmp)
+
+    def test_change_persists_resets_and_rejects_bad_paths(self):
+        current = self.client.get("/api/workspace").get_json()
+        self.assertEqual(Path(current["workspace"]), self.workspace.resolve())
+        self.assertTrue(current["workspace_is_default"])
+        before = current["workspace"]
+
+        empty = self.client.post("/api/workspace", json={"path": "  "})
+        self.assertEqual(empty.status_code, 400)
+        self.assertIn("填写", empty.get_json()["error"])
+
+        not_dir = self.root / "not-a-dir.txt"
+        not_dir.write_text("x", encoding="utf-8")
+        rejected = self.client.post("/api/workspace", json={"path": str(not_dir)})
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("文件", rejected.get_json()["error"])
+
+        missing = self.root / "nope" / "child"
+        missing_response = self.client.post("/api/workspace", json={"path": str(missing)})
+        self.assertEqual(missing_response.status_code, 400)
+        self.assertIn("上一级", missing_response.get_json()["error"])
+        self.assertFalse((self.root / "nope").exists())
+
+        wrapped = self.client.post("/api/workspace", json={"path": str(ROOT)})
+        self.assertEqual(wrapped.status_code, 400, wrapped.get_data(as_text=True))
+        self.assertIn("程序", wrapped.get_json()["error"])
+        parent = self.client.post("/api/workspace", json={"path": str(ROOT.parent)})
+        self.assertEqual(parent.status_code, 400)
+        self.assertIn("程序", parent.get_json()["error"])
+
+        if os.name != "nt":
+            windows = self.client.post("/api/workspace", json={"path": r"C:\Users\实习生\材料"})
+            self.assertEqual(windows.status_code, 400)
+            self.assertIn("Windows", windows.get_json()["error"])
+
+        self.assertEqual(self.client.get("/api/workspace").get_json()["workspace"], before)
+        self.assertFalse(self.settings.exists())
+
+        chosen = self.root / "会议材料"
+        saved = self.client.post("/api/workspace", json={"path": '"' + str(chosen) + '"'})
+        self.assertEqual(saved.status_code, 200, saved.get_data(as_text=True))
+        body = saved.get_json()
+        self.assertEqual(Path(body["workspace"]), chosen.resolve())
+        self.assertFalse(body["workspace_is_default"])
+        self.assertTrue(chosen.is_dir())
+        stored = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(Path(stored["path"]), chosen.resolve())
+
+        with mock.patch.dict(os.environ, {"WORKSPACE_DIR": str(self.workspace)}, clear=False):
+            restarted = app_module.create_app(settings_path=self.settings)
+        restarted_client = TrackingClient(restarted.test_client())
+        self.addCleanup(restarted_client.close)
+        again = restarted_client.get("/api/workspace").get_json()
+        self.assertEqual(Path(again["workspace"]), chosen.resolve())
+        self.assertEqual(Path(again["workspace_default"]), self.workspace.resolve())
+        self.assertFalse(again["workspace_is_default"])
+        self.assertEqual(again["workspace_warning"], "")
+
+        reset = self.client.post("/api/workspace", json={"reset": True})
+        self.assertEqual(reset.status_code, 200, reset.get_data(as_text=True))
+        self.assertEqual(Path(reset.get_json()["workspace"]), self.workspace.resolve())
+        self.assertTrue(reset.get_json()["workspace_is_default"])
+        self.assertFalse(self.settings.exists())
+
+    def test_unusable_saved_path_falls_back_to_default(self):
+        parent = self.root / "parent"
+        parent.mkdir()
+        nested = parent / "child"
+        created = self.client.post("/api/workspace", json={"path": str(nested)})
+        self.assertEqual(created.status_code, 200, created.get_data(as_text=True))
+        shutil.rmtree(parent)
+        self.settings.write_text("{", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"WORKSPACE_DIR": str(self.workspace)}, clear=False):
+            restarted = app_module.create_app(settings_path=self.settings)
+        client = TrackingClient(restarted.test_client())
+        self.addCleanup(client.close)
+        body = client.get("/api/workspace").get_json()
+        self.assertEqual(Path(body["workspace"]), self.workspace.resolve())
+        self.assertIn("读不了", body["workspace_warning"])
+        self.assertFalse(parent.exists())
+
+        bad = self.root / "file.txt"
+        bad.write_text("x", encoding="utf-8")
+        workspace_config.write_setting(self.settings, bad)
+        with mock.patch.dict(os.environ, {"WORKSPACE_DIR": str(self.workspace)}, clear=False):
+            again = app_module.create_app(settings_path=self.settings)
+        again_client = TrackingClient(again.test_client())
+        self.addCleanup(again_client.close)
+        fallen = again_client.get("/api/config").get_json()
+        self.assertEqual(Path(fallen["workspace"]), self.workspace.resolve())
+        self.assertIn("文件", fallen["workspace_warning"])
+
+    def test_browse_fills_a_path_without_switching(self):
+        picked = str(self.root / "picked")
+        with mock.patch("launcher.pick_folder", return_value=picked):
+            response = self.client.post("/api/workspace/browse", json={})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual(response.get_json()["path"], picked)
+        self.assertFalse(response.get_json()["cancelled"])
+        self.assertEqual(Path(self.client.get("/api/workspace").get_json()["workspace"]), self.workspace.resolve())
+        with mock.patch("launcher.pick_folder", return_value=None):
+            cancelled = self.client.post("/api/workspace/browse", json={})
+        self.assertTrue(cancelled.get_json()["cancelled"])
+        with mock.patch("launcher.pick_folder", side_effect=launcher.FolderDialogError("弹不出")):
+            failed = self.client.post("/api/workspace/browse", json={})
+        self.assertEqual(failed.status_code, 400)
+        self.assertIn("弹不出", failed.get_json()["error"])
+
+
+class LauncherTests(unittest.TestCase):
+    def test_port_open_and_closed(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        port = sock.getsockname()[1]
+        self.assertTrue(launcher.port_open(port, timeout=0.5))
+        sock.close()
+        self.assertFalse(launcher.port_open(port, timeout=0.2))
+
+    def test_new_api_is_left_alone_when_the_port_is_open(self):
+        calls = []
+        logs = []
+        ok = launcher.ensure_new_api(
+            port_open_fn=lambda port: True,
+            run_fn=lambda argv: calls.append(argv) or True,
+            which_fn=lambda name: "wslc",
+            sleep_fn=lambda _seconds: None,
+            log=logs.append,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(calls, [])
+        self.assertTrue(any("不再启动第二个" in line for line in logs))
+
+    def test_new_api_starts_with_the_same_fallback_as_the_bat(self):
+        calls = []
+
+        def run_fn(argv):
+            calls.append(list(argv))
+            return argv[1] != "start"
+
+        state = {"checks": 0}
+
+        def port_open_fn(_port):
+            state["checks"] += 1
+            return state["checks"] > 3
+
+        logs = []
+        ok = launcher.ensure_new_api(
+            port_open_fn=port_open_fn,
+            run_fn=run_fn,
+            which_fn=lambda name: "wslc",
+            sleep_fn=lambda _seconds: None,
+            log=logs.append,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(calls[0], ["wslc", "start", "new-api"])
+        self.assertEqual(calls[1], list(launcher.NEWAPI_RUN))
+        self.assertNotIn("Docker", " ".join(" ".join(item) for item in calls))
+        self.assertTrue(any("wslc run -d --name new-api" in line for line in logs))
+
+    def test_missing_wslc_does_not_start_the_app(self):
+        logs = []
+
+        def run_fn(_argv):
+            raise AssertionError("没有 wslc 时不应该执行命令")
+
+        ok = launcher.ensure_new_api(
+            port_open_fn=lambda _port: False,
+            run_fn=run_fn,
+            which_fn=lambda _name: None,
+            sleep_fn=lambda _seconds: None,
+            log=logs.append,
+        )
+        self.assertFalse(ok)
+        self.assertIn("找不到 wslc", "\n".join(logs))
+
+    def test_gives_up_when_port_never_opens(self):
+        logs = []
+        ok = launcher.ensure_new_api(
+            port_open_fn=lambda _port: False,
+            run_fn=lambda _argv: False,
+            which_fn=lambda _name: "wslc",
+            sleep_fn=lambda _seconds: None,
+            log=logs.append,
+        )
+        self.assertFalse(ok)
+        text = "\n".join(logs)
+        self.assertIn("没有响应", text)
+        self.assertIn("浏览器也不会打开", text)
+        self.assertNotIn("Docker", text)
+
+    def test_pick_folder_explains_when_there_is_no_window(self):
+        with self.assertRaises(launcher.FolderDialogError) as caught:
+            launcher.pick_folder(system="posix")
+        self.assertIn("保存路径", str(caught.exception))
+
+    def test_pick_folder_on_windows_uses_powershell_and_can_cancel(self):
+        seen = {}
+
+        def runner(argv, env):
+            seen["argv"] = argv
+            seen["env"] = env
+            return "D:\\实习\\材料"
+
+        chosen = launcher.pick_folder("D:\\old", runner=runner, system="nt")
+        self.assertEqual(chosen, "D:\\实习\\材料")
+        self.assertEqual(seen["argv"][:4], ["powershell", "-NoProfile", "-STA", "-Command"])
+        self.assertIn("FolderBrowserDialog", seen["argv"][4])
+        self.assertNotIn("docker", seen["argv"][4].lower())
+        self.assertEqual(seen["env"]["WORKBUDDY_BROWSE_INITIAL"], "D:\\old")
+        self.assertIsNone(launcher.pick_folder("D:\\old", runner=lambda _argv, _env: "  ", system="nt"))
+        raw = "D:\\实习\\材料".encode("utf-16")
+        self.assertIn("实习", launcher._decode_output(raw))
+        self.assertIn("材料", launcher._decode_output("D:\\实习\\材料".encode("utf-8")))
 
 
 if __name__ == "__main__":
