@@ -116,7 +116,8 @@ def write_file(workspace: Path, rel: str, content: str, also_docx: bool = False)
         return [relative(workspace, target)]
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8", newline="\n")
+    # 按确认时的字符串原样落盘。用二进制写，避免 Windows 文本模式把换行改掉。
+    target.write_bytes(content.encode("utf-8"))
     written = [relative(workspace, target)]
     if not also_docx:
         return written

@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 import tools
 from openai import APIConnectionError, APIStatusError, AuthenticationError, OpenAI
@@ -31,7 +32,7 @@ SYSTEM_PROMPT = """你是办公助手。用户交来一件工作，你把它做�
 1. 先调用 set_plan，用 2 到 5 条短句写出步骤。
 2. 需要材料时用 list_files、read_file。只能读授权工作区里的文件。
 3. 只有用户在任务里给出了 http(s) 链接，或该链接在允许名单里，才可以 fetch_url。不要搜索，不要顺着页面继续抓别的链接。
-4. 交付物用 write_file 写成 Markdown，路径用相对路径，例如 会议纪要.md。系统会先请用户确认，确认前不要说文件已经保存。
+4. 交付物用 write_file 写成 Markdown，路径用相对路径，例如 会议纪要.md。工作区文件夹由用户在页面上设定。你只写相对路径，不要尝试修改工作区位置。系统会先请用户确认，确认前不要说文件已经保存。
 5. 写完后用两三句话说明写了什么、文件叫什么。说明里不要重复贴出全文。
 
 限制：
@@ -154,7 +155,8 @@ class Task:
         self.model = model
         self.base_url = base_url
         self.api_key = api_key
-        self.workspace = workspace
+        self._workspace = workspace
+        self.deliverable_roots: dict[str, Path] = {}
         self.allowlist = allowlist
         self.model_timeout = model_timeout
         self.status = "running"
@@ -176,8 +178,22 @@ class Task:
         self.tools_rejected = False
         self.turns = 0
         self.thread: threading.Thread | None = None
+        self.inflight = False
+        self.cancel_requested = False
+        self.write_attempted = False
+        self.writing = False
         self._seq = 0
         self.add_event("user", content=text)
+
+    @property
+    def workspace(self) -> Path:
+        value = self._workspace
+        if isinstance(value, Path):
+            return value
+        getter = getattr(value, "get", None)
+        if callable(getter):
+            return Path(getter())
+        return Path(value)
 
     def add_user(self, text: str) -> None:
         self.user_texts.append(text)
@@ -205,25 +221,29 @@ class Task:
             events = [dict(item) for item in self.events]
             plan = list(self.plan)
             error = dict(self.error) if self.error else None
+            roots = dict(self.deliverable_roots)
             snapshot = {
                 "id": self.id,
                 "title": self.title,
                 "model": self.model,
                 "status": self.status,
+                "status_label": status_label(self.status, self.phase),
                 "phase": self.phase,
                 "plan": plan,
                 "events": events,
                 "pending_write": pending,
                 "error": error,
                 "turns": self.turns,
+                "inflight": self.inflight,
                 "created_at": self.created_at,
             }
+        fallback = self.workspace
         files = []
         for rel in deliverables:
-            path = self.workspace / rel
+            path = Path(roots.get(rel, fallback)) / rel
             files.append({"name": rel, "size": path.stat().st_size if path.is_file() else 0})
         snapshot["deliverables"] = files
-        snapshot["preview"] = _preview(self.workspace, deliverables)
+        snapshot["preview"] = _preview(roots, deliverables, fallback)
         return snapshot
 
     def summary(self) -> dict:
@@ -233,23 +253,46 @@ class Task:
                 "title": self.title,
                 "model": self.model,
                 "status": self.status,
+                "status_label": status_label(self.status, self.phase),
                 "phase": self.phase,
                 "created_at": self.created_at,
                 "turns": self.turns,
+                "inflight": self.inflight,
             }
 
 
-def _preview(workspace, deliverables: list[str]) -> dict | None:
+def status_label(status: str, phase: str) -> str:
+    if status == "awaiting_confirmation":
+        return "等待你确认写入"
+    if status == "cancelled":
+        return "已取消"
+    if status == "error":
+        return "出错了"
+    if status == "delivered":
+        return "已交付"
+    if status == "answered":
+        return "已回答"
+    if status == "no_file":
+        return "未生成文件"
+    if phase == "acting":
+        return "正在执行"
+    if phase == "delivering":
+        return "正在整理交付"
+    return "正在规划"
+
+
+def _preview(roots: dict, deliverables: list[str], fallback: Path) -> dict | None:
     names = [name for name in deliverables if name.lower().endswith(".md")]
     if not names:
         return None
-    path = workspace / names[-1]
+    rel = names[-1]
+    path = Path(roots.get(rel, fallback)) / rel
     if not path.is_file():
         return None
     text = path.read_text(encoding="utf-8")
     if len(text) > 20_000:
         text = text[:20_000] + "\n…"
-    return {"name": names[-1], "content": text}
+    return {"name": rel, "content": text}
 
 
 def normalize_base_url(url: str) -> str:
@@ -284,8 +327,15 @@ def resolve_model(name: str) -> str:
 
 def run_task(task: Task, confirm_timeout: float = 600, client: OpenAI | None = None) -> None:
     try:
+        with task.lock:
+            task.inflight = True
         _run(task, confirm_timeout, client)
     except Exception as exc:
+        with task.lock:
+            cancelled = task.cancel_requested
+        if cancelled:
+            _mark_cancelled(task)
+            return
         code, message, hint = classify_error(exc)
         secret = task.api_key
         if secret:
@@ -293,12 +343,23 @@ def run_task(task: Task, confirm_timeout: float = 600, client: OpenAI | None = N
             hint = hint.replace(secret, "sk-…")
         task.error = {"code": code, "message": message, "hint": hint}
         with task.lock:
-            task.status = "error"
-        task.add_event("error", code=code, message=message, hint=hint)
+            if task.cancel_requested:
+                task.status = "cancelled"
+                task.pending = None
+            else:
+                task.status = "error"
+        if not task.cancel_requested:
+            task.add_event("error", code=code, message=message, hint=hint)
         log.error("task %s failed: %s", task.id, type(exc).__name__)
+    finally:
+        with task.lock:
+            task.inflight = False
+            task.writing = False
 
 
 def _run(task: Task, confirm_timeout: float, client: OpenAI | None) -> None:
+    if _halt_if_cancelled(task):
+        return
     task.turns += 1
     task.set_phase("planning")
     owned = client or OpenAI(
@@ -308,7 +369,11 @@ def _run(task: Task, confirm_timeout: float, client: OpenAI | None) -> None:
         max_retries=0,
     )
     for _round in range(MAX_ROUNDS):
+        if _halt_if_cancelled(task):
+            return
         message = _complete(owned, task)
+        if _halt_if_cancelled(task):
+            return
         calls, final_text = interpret(message)
         if not calls:
             task.set_phase("delivering")
@@ -316,9 +381,7 @@ def _run(task: Task, confirm_timeout: float, client: OpenAI | None) -> None:
             text = text.strip() or "（模型没有留下说明）"
             task.messages.append({"role": "assistant", "content": text})
             task.add_event("assistant", content=text)
-            with task.lock:
-                task.status = "done"
-                task.pending = None
+            _finish(task)
             return
 
         names = [call.name for call in calls]
@@ -330,24 +393,71 @@ def _run(task: Task, confirm_timeout: float, client: OpenAI | None) -> None:
         if calls[0].native:
             task.messages.append(_assistant_native(message))
             for call in calls:
+                if _halt_if_cancelled(task):
+                    return
                 result = _execute(task, call, confirm_timeout)
                 task.messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+                if _halt_if_cancelled(task):
+                    return
         else:
             task.messages.append({"role": "assistant", "content": message.content or ""})
             chunks = []
             for call in calls:
+                if _halt_if_cancelled(task):
+                    return
                 result = _execute(task, call, confirm_timeout)
                 chunks.append(f"工具 {call.name} 的结果：\n{result}")
-            task.messages.append({"role": "user", "content": "\n\n".join(chunks)})
+                if _halt_if_cancelled(task):
+                    return
+            if chunks:
+                task.messages.append({"role": "user", "content": "\n\n".join(chunks)})
 
+    if _halt_if_cancelled(task):
+        return
     task.error = {
         "code": "limit",
         "message": "这一轮步骤太多，先停下来。",
         "hint": "可以追问，让它从当前结果接着做；或者把任务拆小一点。",
     }
     with task.lock:
-        task.status = "error"
-    task.add_event("error", **task.error)
+        if task.cancel_requested:
+            task.status = "cancelled"
+            task.pending = None
+        else:
+            task.status = "error"
+    if not task.cancel_requested:
+        task.add_event("error", **task.error)
+
+
+def _halt_if_cancelled(task: Task) -> bool:
+    with task.lock:
+        if not task.cancel_requested:
+            return False
+        task.status = "cancelled"
+        task.pending = None
+    return True
+
+
+def _mark_cancelled(task: Task) -> None:
+    with task.lock:
+        task.cancel_requested = True
+        task.status = "cancelled"
+        task.pending = None
+
+
+def _finish(task: Task) -> None:
+    """一轮结束时才定状态。有文件落盘才是已交付，不能因为模型回了话就当成交付。"""
+    with task.lock:
+        task.pending = None
+        if task.cancel_requested:
+            task.status = "cancelled"
+            return
+        if task.deliverables:
+            task.status = "delivered"
+        elif task.write_attempted:
+            task.status = "no_file"
+        else:
+            task.status = "answered"
 
 
 def _complete(client: OpenAI, task: Task):
@@ -397,14 +507,16 @@ def _execute(task: Task, call: Call, confirm_timeout: float) -> str:
         return "工具执行失败。"
 
 
-def _record_partial(task: Task, written: list[str]) -> None:
+def _record_partial(task: Task, written: list[str], root: Path | None = None) -> None:
     if not written:
         return
+    folder = root if root is not None else task.workspace
     with task.lock:
         for item in written:
             if item in task.deliverables:
                 task.deliverables.remove(item)
             task.deliverables.append(item)
+            task.deliverable_roots[item] = folder
 
 
 def _dispatch(task: Task, call: Call, confirm_timeout: float) -> str:
@@ -472,14 +584,48 @@ def _set_plan(task: Task, steps) -> str:
     return "已记录计划：" + "；".join(clean)
 
 
+def _normalize_newlines(content: str) -> str:
+    return content.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _write_manifest(workspace, rel: str, target: Path) -> list[dict]:
+    kind = "docx" if target.suffix.lower() == ".docx" else "text"
+    files = [{
+        "path": rel,
+        "action": "overwrite" if target.exists() else "create",
+        "kind": kind,
+    }]
+    if kind == "docx":
+        return files
+    docx_rel = Path(rel).with_suffix(".docx").as_posix()
+    try:
+        docx_target = tools.resolve(workspace, docx_rel)
+    except tools.ToolError:
+        return files
+    files.append({
+        "path": docx_rel,
+        "action": "overwrite" if docx_target.exists() else "create",
+        "kind": "docx",
+        "optional": True,
+    })
+    return files
+
+
 def _write(task: Task, args: dict, confirm_timeout: float) -> str:
+    task.write_attempted = True
+    if _halt_if_cancelled(task):
+        return "已取消，文件没有改动。"
     path = str(args.get("path") or "").strip()
     content = args.get("content")
     if not isinstance(content, str):
         content = "" if content is None else str(content)
+    # 确认框里的全文就是稍后落盘的正文。先定稿，保存时不再生成一版。
+    # 文件夹也在这一刻定下来。确认之后就写到这个目录，即使设置又被改过。
+    content = _normalize_newlines(content)
+    root = task.workspace
     try:
-        target = tools.resolve(task.workspace, path)
-        rel = tools.relative(task.workspace, target)
+        target = tools.resolve(root, path)
+        rel = tools.relative(root, target)
     except tools.ToolError as exc:
         task.add_event("tool", name="write_file", status="error", summary=str(exc))
         return str(exc)
@@ -490,55 +636,117 @@ def _write(task: Task, args: dict, confirm_timeout: float) -> str:
         task.add_event("tool", name="write_file", status="error", summary="内容太长，没有写入")
         return "内容超过 20 万字，没有写入。"
 
+    files = _write_manifest(root, rel, target)
     overwrite = target.exists()
-    suggest_docx = bool(args.get("also_docx")) or rel.lower().endswith(".md")
+    suggest_docx = target.suffix.lower() != ".docx" and (
+        bool(args.get("also_docx")) or rel.lower().endswith(".md")
+    )
+    created = [item["path"] for item in files if item["action"] == "create" and not item.get("optional")]
+    covered = [item["path"] for item in files if item["action"] == "overwrite" and not item.get("optional")]
+    summary = []
+    if created:
+        summary.append("将新建 " + "、".join(created))
+    if covered:
+        summary.append("将覆盖 " + "、".join(covered))
     event = task.add_event(
         "tool",
         name="write_file",
         status="awaiting_confirmation",
-        summary=("将覆盖 " if overwrite else "将新建 ") + rel,
+        summary="；".join(summary) or ("将覆盖 " if overwrite else "将新建 ") + rel,
     )
     pending = {
         "path": rel,
         "overwrite": overwrite,
-        "preview": content[:2000],
-        "truncated": len(content) > 2000,
+        "content": content,
+        "preview": content,
+        "truncated": False,
         "chars": len(content),
         "also_docx": suggest_docx,
+        "files": files,
+        "workspace": str(root),
     }
     with task.lock:
-        task.confirm_event.clear()
-        task.confirm_result = None
-        task.pending = pending
-        task.status = "awaiting_confirmation"
+        if task.cancel_requested:
+            cancelled_early = True
+        else:
+            task.confirm_event.clear()
+            task.confirm_result = None
+            task.pending = pending
+            task.status = "awaiting_confirmation"
+            cancelled_early = False
+    if cancelled_early:
+        event["status"] = "cancelled"
+        event["summary"] = "已取消，文件没有改动。"
+        return "已取消，文件没有改动。"
+
     signaled = task.confirm_event.wait(confirm_timeout)
-    with task.lock:
-        decision = dict(task.confirm_result or {})
-        task.pending = None
-        if task.status == "awaiting_confirmation":
-            task.status = "running"
-    if not signaled or not decision.get("approved"):
-        reason = "等待确认超时，没有写入。" if not signaled else "用户拒绝了这次写入，文件没有改动。"
-        event["status"] = "rejected"
+    decision_kind, saved_path, saved_content, also_docx, saved_root = _take_write_decision(task, signaled)
+    if decision_kind != "write":
+        if decision_kind == "cancelled":
+            reason = "已取消，文件没有改动。"
+            event["status"] = "cancelled"
+        elif decision_kind == "timeout":
+            reason = "等待确认超时，没有写入。"
+            event["status"] = "rejected"
+        else:
+            reason = "用户拒绝了这次写入，文件没有改动。"
+            event["status"] = "rejected"
         event["summary"] = reason
         return reason
 
     try:
         written = tools.write_file(
-            task.workspace,
-            rel,
-            content,
-            also_docx=_as_bool(decision.get("also_docx")),
+            saved_root,
+            saved_path,
+            saved_content,
+            also_docx=also_docx,
         )
     except tools.ToolError as exc:
-        _record_partial(task, exc.written)
+        _record_partial(task, exc.written, saved_root)
         event["status"] = "error"
         event["summary"] = str(exc)
         return str(exc)
-    _record_partial(task, written)
+    finally:
+        with task.lock:
+            task.writing = False
+    _record_partial(task, written, saved_root)
     event["status"] = "done"
     event["summary"] = "已写入 " + "、".join(written)
     return "已写入：" + "、".join(written) + "。请告诉用户文件名，不要声称还有别的文件。"
+
+
+def _take_write_decision(task: Task, signaled: bool):
+    """在同一把锁里决定写不写。确认到的是等待前冻结的正文，取消则一份都不写。"""
+    with task.lock:
+        decision = dict(task.confirm_result or {})
+        payload = task.pending if isinstance(task.pending, dict) else None
+        content = payload.get("content") if payload else None
+        path = payload.get("path") if payload else None
+        workspace_text = payload.get("workspace") if payload else None
+        cancelled = bool(task.cancel_requested or decision.get("cancelled"))
+        approved = bool(signaled and decision.get("approved") and not cancelled)
+        can_write = approved and isinstance(content, str) and isinstance(path, str) and bool(path)
+        task.pending = None
+        if can_write:
+            task.writing = True
+            if task.status == "awaiting_confirmation":
+                task.status = "running"
+            return "write", path, content, _as_bool(decision.get("also_docx")), _folder_from_pending(task, workspace_text)
+        task.writing = False
+        if cancelled:
+            task.status = "cancelled"
+            return "cancelled", None, None, False, None
+        if task.status == "awaiting_confirmation":
+            task.status = "running"
+        if not signaled:
+            return "timeout", None, None, False, None
+        return "rejected", None, None, False, None
+
+
+def _folder_from_pending(task: Task, workspace_text) -> Path:
+    if isinstance(workspace_text, str) and workspace_text.strip():
+        return Path(workspace_text)
+    return task.workspace
 
 
 def _assistant_native(message) -> dict:
