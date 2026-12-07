@@ -151,7 +151,7 @@ def create_app(
             app.config["MODELS"].add(str(data.get("name") or ""), data.get("temperature"))
         except models_config.ModelError as exc:
             return jsonify(ok=False, error=str(exc)), 400
-        return jsonify(ok=True, note="已添加。点「改用」后，下一次任务用它。" + _model_note(app), **app.config["MODELS"].public())
+        return jsonify(ok=True, note="已添加。", **app.config["MODELS"].public())
 
     @app.post("/api/models/active")
     def activate_model():
@@ -160,7 +160,7 @@ def create_app(
             app.config["MODELS"].set_active(str(data.get("name") or ""))
         except models_config.ModelError as exc:
             return jsonify(ok=False, error=str(exc)), 400
-        note = _model_note(app) or "已改用这个模型。新任务和接下来的追问用它。"
+        note = _model_note(app) or "已改用。"
         return jsonify(ok=True, note=note, **app.config["MODELS"].public())
 
     @app.post("/api/models/remove")
@@ -495,7 +495,7 @@ def _resolve_requested_model(app: Flask, requested: str) -> str:
 
 def _model_note(app: Flask) -> str:
     if _workspace_busy(app):
-        return "正在跑的任务仍用原来的模型。这里改的是下一次追问或新任务。"
+        return "这一轮仍用原来的模型。"
     return ""
 
 

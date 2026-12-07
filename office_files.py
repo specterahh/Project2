@@ -71,7 +71,7 @@ def read_for_model(path: Path, display: str) -> str:
     if len(data) > MAX_OFFICE_BYTES:
         raise OfficeError("这个办公文件超过 8MB，助手不读。")
     try:
-        text, _blocks, note = _describe_bytes(suffix, data)
+        text, _blocks, _note = _describe_bytes(suffix, data)
     except OfficeError:
         raise
     except Exception as exc:
@@ -82,7 +82,7 @@ def read_for_model(path: Path, display: str) -> str:
     body = text
     if len(body) > MAX_MODEL_CHARS:
         body = body[:MAX_MODEL_CHARS] + f"\n… 后面省略了，全文 {total} 字。"
-    header = f"文件 {display}（{LABELS.get(suffix, '办公文件')}，{note}）共 {total} 字。\n"
+    header = f"文件 {display}（{LABELS.get(suffix, '办公文件')}）共 {total} 字。\n"
     return header + body
 
 
@@ -112,16 +112,13 @@ def describe_file(path: Path) -> dict:
 def _describe_bytes(suffix: str, data: bytes) -> tuple[str, list[dict], str]:
     if suffix == ".docx":
         text, blocks = _docx_preview(data)
-        note = "抽出的是标题、段落和表格里的文字。页眉、批注和复杂排版没有带上。"
-        return text, blocks, note
+        return text, blocks, ""
     if suffix == ".xlsx":
         text, blocks = _xlsx_preview(data)
-        note = "抽出的是单元格里的文字和数字。公式、图表和原来的格式没有带上。"
-        return text, blocks, note
+        return text, blocks, ""
     if suffix == ".pdf":
         text, blocks = _pdf_preview(data)
-        note = "抽出的是页面上的文字。扫描件如果没有文字层，这里读不到。"
-        return text, blocks, note
+        return text, blocks, ""
     raise OfficeError("这个格式页面上预览不了。")
 
 
@@ -137,11 +134,7 @@ def _check_text(content: str, label: str) -> str:
 def _build_docx(content: str) -> Artifact:
     data = build_docx_bytes(content)
     text, blocks = _docx_preview(data)
-    note = (
-        "预览是从将要保存的 Word 里读出来的。确认后写入的就是这一份，不会再生成。"
-        "页眉、批注和复杂排版不能逐项保留。"
-    )
-    return Artifact(data, text, blocks, note, "Word", "docx")
+    return Artifact(data, text, blocks, "", "Word", "docx")
 
 
 def _docx_document(content: str):
@@ -262,12 +255,7 @@ def _build_xlsx(content: str, sheets) -> Artifact:
     workbook.save(buffer)
     data = buffer.getvalue()
     text, blocks = _xlsx_preview(data)
-    note = (
-        "预览是从将要保存的 Excel 里读出来的。确认后写入的就是这一份，不会再生成。"
-        "只保留单元格里的文字和数字，公式、图表和原来的复杂格式不会带上。"
-        "以等号开头的内容按文字保存，不会当成公式去算。"
-    )
-    return Artifact(data, text, blocks, note, "Excel", "xlsx")
+    return Artifact(data, text, blocks, "", "Excel", "xlsx")
 
 
 def _coerce_sheets(content: str, sheets) -> list[tuple[str, list[list]]]:
@@ -420,7 +408,7 @@ def _xlsx_preview(data: bytes) -> tuple[str, list[dict]]:
 
 def _build_pdf(content: str) -> Artifact:
     text = _check_text(content, "PDF")
-    font_name, embedded, source = _pdf_font()
+    font_name, embedded, _source = _pdf_font()
     try:
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.styles import ParagraphStyle
@@ -464,15 +452,7 @@ def _build_pdf(content: str) -> Artifact:
         raise OfficeError(f"PDF 没有生成：{exc}") from exc
     data = buffer.getvalue()
     preview, blocks = _pdf_preview(data)
-    if embedded:
-        font_note = f"文件里嵌了本机中文字体（{source}），换台电脑一般也能看。"
-    else:
-        font_note = "这台电脑没找到中文字体文件，PDF 用的是内置宋体名。有的阅读器会显示不出中文，文字仍可复制。"
-    note = (
-        "预览是从将要保存的 PDF 里抽出的文字。确认后写入的就是这一份，不会再生成。"
-        + font_note
-        + "复杂版式不会保留。"
-    )
+    note = "" if embedded else "没有中文字体，中文可能显示不出来。"
     return Artifact(data, preview, blocks, note, "PDF", "pdf")
 
 

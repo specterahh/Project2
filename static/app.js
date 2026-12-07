@@ -1,5 +1,3 @@
-const EXAMPLE = "读工作区里的示例-会议记录.txt，整理成一份给客户运维负责人的一页说明，保存为会议纪要.md。不要写内部系统名，也不要编造记录里没有的数字。";
-
 const TOOL_LABEL = {
   set_plan: "更新计划",
   list_files: "查看工作区",
@@ -74,9 +72,6 @@ async function boot() {
     applyWorkspace(config);
     paintHistoryError(config.history_error);
     if (config.model_warning) setModelNote(config.model_warning, true);
-    if (config.has_env_key) {
-      $("key-hint").textContent = "本机已经配置了 NEWAPI_API_KEY。输入框留空就用那一把；填了则以输入框为准。密钥不会写进仓库，也不会写进任务记录。";
-    }
   } catch (err) {
     showBanner("页面没有读到配置", "刷新看看。如果刚启动，等一两秒再试。");
   }
@@ -112,27 +107,23 @@ function postJSON(url, body) {
 
 function setWorkspaceNote(text, isError) {
   const note = $("workspace-note");
+  note.hidden = !text;
   note.textContent = text || "";
-  note.classList.toggle("is-error", !!isError);
+  note.classList.toggle("is-error", !!isError && !!text);
 }
 
 function setModelNote(text, isError) {
   const note = $("model-note");
-  if (text) note.textContent = text;
+  note.hidden = !text;
+  note.textContent = text || "";
   note.classList.toggle("is-error", !!isError && !!text);
 }
 
 function paintHistoryError(text) {
   const note = $("history-note");
-  if (text) {
-    note.textContent = text;
-    note.classList.add("is-error");
-    return;
-  }
-  note.classList.remove("is-error");
-  if (!note.dataset.custom) {
-    note.textContent = "做过的事会留在这里，关掉再打开也还在。标成「使用中」的工作区，是现在读写用的那一个。";
-  }
+  note.hidden = !text;
+  note.textContent = text || "";
+  note.classList.toggle("is-error", !!text);
 }
 
 function workspaceButtonsLocked(task) {
@@ -160,8 +151,7 @@ function applyWorkspace(config, note) {
   $("workspace-active-pill").textContent = name;
   $("workspace-path").value = path;
   if (config.workspace_warning) setWorkspaceNote(config.workspace_warning, true);
-  else if (note) setWorkspaceNote(note, false);
-  else setWorkspaceNote("读取、写入、确认、下载和追问都用标成使用中的这一个。列表会记住。", false);
+  else setWorkspaceNote(note || "", false);
   paintWorkspaces(config.workspaces || []);
   paintWorkspaceLock(activeTask);
 }
@@ -214,7 +204,7 @@ function paintWorkspaces(items) {
       remove.textContent = "移除";
       remove.onclick = () => {
         const label = item.name || "这个工作区";
-        if (!window.confirm("从列表里移除「" + label + "」？文件夹里的文件还在。")) return;
+        if (!window.confirm("移除「" + label + "」？")) return;
         changeWorkspace({ action: "remove", id: item.id });
       };
       actions.appendChild(remove);
@@ -233,9 +223,7 @@ async function saveWorkspace(body) {
     const data = await postJSON("/api/workspace", body);
     applyWorkspace(
       data,
-      body.reset
-        ? "已恢复默认文件夹。重启之后还是这个。"
-        : "已改用这个文件夹。读取、写入、确认、下载和追问都会用它。重启之后还在。",
+      body.reset ? "已恢复默认。" : "已改用。",
     );
   } catch (err) {
     setWorkspaceNote(err.message, true);
@@ -252,10 +240,10 @@ async function changeWorkspace(body) {
   try {
     const data = await postJSON("/api/workspaces", body);
     const note = body.action === "remove"
-      ? "已从列表移除。文件夹里的文件还在。"
+      ? "已移除。"
       : body.action === "add"
-        ? "已添加，并改用这个工作区。"
-        : "已改用这个工作区。";
+        ? "已添加。"
+        : "已改用。";
     $("workspace-name").value = "";
     applyWorkspace(data, note);
   } catch (err) {
@@ -273,11 +261,11 @@ async function browseWorkspace() {
   try {
     const data = await postJSON("/api/workspace/browse", {});
     if (data.cancelled || !data.path) {
-      setWorkspaceNote("没有选择文件夹。可以在上面直接填路径。", false);
+      setWorkspaceNote("没有选择。", false);
       return;
     }
     $("workspace-path").value = data.path;
-    setWorkspaceNote("已填入选中的文件夹。点添加工作区或保存路径后才会改。", false);
+    setWorkspaceNote("已填入。", false);
   } catch (err) {
     setWorkspaceNote(err.message, true);
   } finally {
@@ -349,17 +337,13 @@ function paintModelRows(options) {
 }
 
 function paintModelHint() {
-  if (!activeTask || !modelSelect.value) return;
-  const busy = activeTask.status === "running" || activeTask.status === "awaiting_confirmation" || activeTask.inflight;
-  if (activeTask.model && activeTask.model !== modelSelect.value) {
-    if (busy) {
-      setModelNote("这一轮仍用「" + activeTask.model + "」。换模型从下一次追问或新任务开始。", false);
-      return;
-    }
-    setModelNote("这条任务上次用的是「" + activeTask.model + "」。点继续会改用「" + modelSelect.value + "」。", false);
+  const note = $("model-note");
+  const busy = activeTask && (activeTask.status === "running" || activeTask.status === "awaiting_confirmation" || activeTask.inflight);
+  if (busy && activeTask.model && modelSelect.value && activeTask.model !== modelSelect.value) {
+    setModelNote("这一轮仍用「" + activeTask.model + "」。", false);
     return;
   }
-  if (busy) setModelNote("这一轮用的是「" + activeTask.model + "」。现在改模型，要等这一轮结束。", false);
+  if (note.textContent.indexOf("这一轮仍用") === 0) setModelNote("", false);
 }
 
 async function switchModel(name) {
@@ -415,7 +399,7 @@ async function saveTemperature() {
       temperature: $("model-temperature").value,
     });
     applyModels(data);
-    setModelNote("温度已记下。下一次任务用这个。", false);
+    setModelNote("已记下。", false);
   } catch (err) {
     setModelNote(err.message, true);
   } finally {
@@ -697,18 +681,17 @@ function paintConfirm(task) {
   kind.hidden = !label;
   kind.className = "type type-" + (pending.format || "text");
   kind.textContent = label;
-  const title = overwrites.length ? "写入前确认，下面有文件会被覆盖" : "写入前确认，下面的文件都会新建";
-  $("confirm-title").textContent = label ? label + " · " + title : title;
-  const where = pending.workspace ? "工作区：" + pending.workspace + "。" : "";
-  if (pending.binary) {
-    const size = pending.bytes ? "约 " + formatSize(pending.bytes) + "。" : "";
-    $("confirm-meta").textContent = where + size + (pending.note || "确认后按这一份写入，不会再生成。");
-  } else {
+  $("confirm-title").textContent = "写入前确认";
+  const facts = [];
+  if (pending.workspace) facts.push(pending.workspace);
+  if (pending.binary && pending.bytes) facts.push(formatSize(pending.bytes));
+  else if (!pending.binary) {
     const full = pending.content != null ? pending.content : (pending.preview || "");
     const chars = pending.chars != null ? pending.chars : full.length;
-    $("confirm-meta").textContent = where + "共 " + chars + " 字。下面是将要保存的全文，确认后按这份写入，不会重新生成。先不写的话，文件保持原样。"
-      + (pending.note ? " " + pending.note : "");
+    facts.push(chars + " 字");
   }
+  const meta = facts.join(" · ");
+  $("confirm-meta").textContent = pending.note ? (meta ? meta + " " + pending.note : pending.note) : meta;
   paintConfirmBody(pending);
   const optional = files.some((file) => file.optional);
   $("docx-toggle").hidden = !!pending.binary || !optional;
@@ -767,7 +750,7 @@ function paintFiles(task) {
   if (!files.length) {
     const note = document.createElement("p");
     note.className = "muted";
-    note.textContent = "确认写入之后，文件会出现在这里。";
+    note.textContent = "还没有文件。";
     box.appendChild(note);
     return;
   }
@@ -863,7 +846,7 @@ function renderBlocks(target, blocks) {
       if (block.truncated) {
         const more = document.createElement("p");
         more.className = "muted";
-        more.textContent = "只显示前几行。确认写入的是完整表格。";
+        more.textContent = "…";
         wrap.appendChild(more);
       }
       target.appendChild(wrap);
@@ -1087,7 +1070,6 @@ $("model-new").addEventListener("keydown", (event) => {
 });
 $("model-temperature").addEventListener("change", saveTemperature);
 $("start").onclick = startTask;
-$("example").onclick = () => { taskInput.value = EXAMPLE; taskInput.focus(); };
 $("send-followup").onclick = sendFollowup;
 $("approve").onclick = () => decide(true);
 $("reject").onclick = () => decide(false);

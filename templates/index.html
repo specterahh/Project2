@@ -21,21 +21,18 @@
   <aside class="card side">
     <section>
       <h2>新任务</h2>
-      <p class="lead">写下一件要办的事。助手先列步骤，再读工作区里的材料，交出可以打开的文件。写之前会先给你看。</p>
       <label for="task">要做的事</label>
-      <textarea id="task" rows="5" placeholder="例如：读示例会议记录，整理成给客户的一页说明，保存为会议纪要.md"></textarea>
+      <textarea id="task" rows="5"></textarea>
       <div class="row">
         <button type="button" class="primary" id="start">开始处理</button>
-        <button type="button" class="ghost" id="example">填入示例</button>
       </div>
-      <p class="hint">用当前模型处理。要引用网页，把 https 链接写进任务。没有搜索。</p>
     </section>
 
     <section class="panel">
       <div class="panel-head">
         <h2>任务记录</h2>
       </div>
-      <p class="hint" id="history-note">做过的事会留在这里，关掉再打开也还在。标成「使用中」的工作区，是现在读写用的那一个。</p>
+      <p class="hint" id="history-note" hidden></p>
       <div id="task-list"><p class="muted">还没有任务。</p></div>
     </section>
 
@@ -46,10 +43,10 @@
       </div>
       <div id="workspace-list" class="stack"></div>
       <label for="workspace-name">名称</label>
-      <input id="workspace-name" maxlength="32" autocomplete="off" placeholder="例如 会议材料">
+      <input id="workspace-name" maxlength="32" autocomplete="off">
       <label for="workspace-path">文件夹路径</label>
-      <input id="workspace-path" spellcheck="false" autocomplete="off" placeholder="例如 D:\实习\材料">
-      <p class="hint" id="workspace-note"></p>
+      <input id="workspace-path" spellcheck="false" autocomplete="off">
+      <p class="hint" id="workspace-note" hidden></p>
       <div class="row">
         <button type="button" class="primary" id="workspace-add">添加工作区</button>
         <button type="button" class="ghost" id="workspace-save">保存路径</button>
@@ -69,15 +66,14 @@
         <option value="glm-4">glm-4</option>
       </select>
       <div id="model-list" class="stack"></div>
-      <p class="hint" id="model-note">走原来的 New API。正在跑的这一轮不会中途换模型。</p>
+      <p class="hint" id="model-note" hidden></p>
       <label for="model-temperature">当前模型的温度</label>
       <input id="model-temperature" type="number" min="0" max="2" step="0.1" value="0.2">
       <label for="model-new">添加模型</label>
       <div class="keyline">
-        <input id="model-new" spellcheck="false" autocomplete="off" placeholder="例如 deepseek-chat">
+        <input id="model-new" spellcheck="false" autocomplete="off">
         <button type="button" class="ghost tiny" id="model-add">添加</button>
       </div>
-      <p class="hint">填网关里已经接上的模型名。不换地址，也不另开账号。温度一般不用改。</p>
     </section>
 
     <details class="conn" open>
@@ -86,23 +82,21 @@
       <input id="base-url" value="http://127.0.0.1:3000/v1" spellcheck="false" autocomplete="off">
       <label for="api-key">sk- 密钥</label>
       <div class="keyline">
-        <input id="api-key" type="password" placeholder="从管理页复制，不写入仓库" spellcheck="false" autocomplete="off">
+        <input id="api-key" type="password" spellcheck="false" autocomplete="off">
         <button type="button" class="ghost tiny" id="toggle-key">显示</button>
       </div>
-      <p class="hint" id="key-hint">留空则使用本机环境变量 NEWAPI_API_KEY。页面上的密钥只留在这次浏览器会话里，不会写进任务记录。</p>
     </details>
   </aside>
 
   <main class="card stage">
     <div id="banner" class="banner" hidden></div>
     <div id="empty" class="empty">
-      <p class="empty-title">从左边交一件工作</p>
+      <p class="empty-title">还没有打开的任务</p>
       <ol class="phases static">
         <li>规划</li>
         <li>执行</li>
         <li>交付</li>
       </ol>
-      <p class="muted">进度留在这一栏。做过的任务在左边，点开可以接着问。交付物在右边，可以下载。</p>
     </div>
     <div id="work" hidden>
       <div class="stage-head">
@@ -130,7 +124,7 @@
       </section>
       <section id="confirm" class="confirm" hidden>
         <div class="confirm-head">
-          <h3 id="confirm-title">写入前请核对</h3>
+          <h3 id="confirm-title">写入前确认</h3>
           <span id="confirm-kind" class="type" hidden></span>
         </div>
         <div id="confirm-files"></div>
@@ -146,7 +140,7 @@
       </section>
       <section class="follow">
         <label for="followup">继续问这件事</label>
-        <textarea id="followup" rows="3" placeholder="例如：把约定单独写成一节"></textarea>
+        <textarea id="followup" rows="3"></textarea>
         <p id="followup-note" class="followup-note" hidden></p>
         <div class="row">
           <button type="button" class="primary" id="send-followup" disabled>继续</button>
@@ -157,7 +151,7 @@
 
   <aside class="card out">
     <h2>交付物</h2>
-    <div id="downloads"><p class="muted">确认写入之后，文件会出现在这里。</p></div>
+    <div id="downloads"><p class="muted">还没有文件。</p></div>
     <h3>预览</h3>
     <article id="preview" class="preview"><p class="muted">还没有可以预览的文件。</p></article>
   </aside>
