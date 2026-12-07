@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import http.client
 import ipaddress
+import os
 import re
 import socket
 import ssl
@@ -87,6 +88,13 @@ def read_file(workspace: Path, rel: str) -> str:
     target = resolve(workspace, rel)
     if not target.is_file():
         raise ToolError(f"没有这个文件：{rel}")
+    if target.suffix.lower() in {".docx", ".xlsx", ".pdf"}:
+        import office_files
+
+        try:
+            return office_files.read_for_model(target, relative(workspace, target))
+        except office_files.OfficeError as exc:
+            raise ToolError(str(exc)) from exc
     size = target.stat().st_size
     if size > MAX_READ_BYTES:
         raise ToolError("文件超过 100KB，助手不读。")
@@ -104,16 +112,40 @@ def read_file(workspace: Path, rel: str) -> str:
     return header + body
 
 
+def write_bytes(workspace: Path, rel: str, data: bytes) -> str:
+    """把已经生成好的字节原样写入。确认框里看到的那一份，就写这一份。"""
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ToolError("没有可写入的内容。")
+    target = resolve(workspace, rel)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_bytes(bytes(data))
+        temporary.replace(target)
+    except OSError as exc:
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            pass
+        raise ToolError(f"没有写进去：{exc}") from exc
+    return relative(workspace, target)
+
+
 def write_file(workspace: Path, rel: str, content: str, also_docx: bool = False) -> list[str]:
     if not str(content or "").strip():
         raise ToolError("内容是空的，没有写入。")
     if len(content) > 200_000:
         raise ToolError("内容超过 20 万字，没有写入。")
     target = resolve(workspace, rel)
-    if target.suffix.lower() == ".docx":
-        target.parent.mkdir(parents=True, exist_ok=True)
-        markdown_to_docx(content, target)
-        return [relative(workspace, target)]
+    if target.suffix.lower() in {".docx", ".xlsx", ".pdf"}:
+        import office_files
+
+        try:
+            artifact = office_files.build(target.suffix.lower(), content, None)
+        except office_files.OfficeError as exc:
+            raise ToolError(str(exc)) from exc
+        return [write_bytes(workspace, rel, artifact.data)]
 
     target.parent.mkdir(parents=True, exist_ok=True)
     # 按确认时的字符串原样落盘。用二进制写，避免 Windows 文本模式把换行改掉。
@@ -135,54 +167,24 @@ def write_file(workspace: Path, rel: str, content: str, also_docx: bool = False)
 
 
 def markdown_to_docx(content: str, target: Path) -> None:
+    import office_files
+
     try:
-        from docx import Document
-    except ImportError as exc:
-        raise ToolError("没有安装 python-docx，不能导出 Word。") from exc
-
-    document = Document()
-    paragraph: list[str] = []
-
-    def flush() -> None:
-        if paragraph:
-            document.add_paragraph(" ".join(paragraph))
-            paragraph.clear()
-
-    for line in content.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            flush()
-            continue
-        if stripped.startswith("### "):
-            flush()
-            document.add_heading(_inline(stripped[4:]), level=3)
-            continue
-        if stripped.startswith("## "):
-            flush()
-            document.add_heading(_inline(stripped[3:]), level=2)
-            continue
-        if stripped.startswith("# "):
-            flush()
-            document.add_heading(_inline(stripped[2:]), level=1)
-            continue
-        if stripped.startswith(("- ", "* ")):
-            flush()
-            text = _inline(stripped[2:])
-            try:
-                document.add_paragraph(text, style="List Bullet")
-            except KeyError:
-                document.add_paragraph("• " + text)
-            continue
-        paragraph.append(_inline(stripped))
-    flush()
-    if not document.paragraphs:
-        document.add_paragraph("")
+        data = office_files.build_docx_bytes(content)
+    except office_files.OfficeError as exc:
+        raise ToolError(str(exc)) from exc
     target.parent.mkdir(parents=True, exist_ok=True)
-    document.save(target)
-
-
-def _inline(text: str) -> str:
-    return re.sub(r"[*_`]+", "", text).strip()
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_bytes(data)
+        temporary.replace(target)
+    except OSError as exc:
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            pass
+        raise ToolError(f"Word 没有生成：{exc}") from exc
 
 
 def fetch_url(url: str, user_text: str, allowlist: str) -> str:

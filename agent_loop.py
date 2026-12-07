@@ -7,6 +7,7 @@ New API 后面的 deepseek-flash 和 glm-4 有时不回 tool_calls，或者直�
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
@@ -16,6 +17,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+import office_files
 import tools
 from openai import APIConnectionError, APIStatusError, AuthenticationError, OpenAI
 
@@ -30,9 +32,12 @@ SYSTEM_PROMPT = """你是办公助手。用户交来一件工作，你把它做�
 
 做法：
 1. 先调用 set_plan，用 2 到 5 条短句写出步骤。
-2. 需要材料时用 list_files、read_file。只能读授权工作区里的文件。
+2. 需要材料时用 list_files、read_file。可以读文本、Word（.docx）、Excel（.xlsx）和 PDF。办公文件读到的是提取出的文字，不是原排版。只能读授权工作区里的文件。
 3. 只有用户在任务里给出了 http(s) 链接，或该链接在允许名单里，才可以 fetch_url。不要搜索，不要顺着页面继续抓别的链接。
-4. 交付物用 write_file 写成 Markdown，路径用相对路径，例如 会议纪要.md。工作区文件夹由用户在页面上设定。你只写相对路径，不要尝试修改工作区位置。系统会先请用户确认，确认前不要说文件已经保存。
+4. 交付物用 write_file。路径用相对路径。可以是 Markdown（如 会议纪要.md）、Word（.docx）、Excel（.xlsx）或 PDF（.pdf）。
+   - Word 和 PDF 把正文写在 content 里，用 # 标题和 - 列表。
+   - Excel 用 sheets：[{"name":"表名","rows":[["列","列"],["值","值"]]}]。不要写公式。
+   工作区文件夹由用户在页面上设定。你只写相对路径，不要尝试修改工作区位置。系统会先请用户确认，确认前不要说文件已经保存。
 5. 写完后用两三句话说明写了什么、文件叫什么。说明里不要重复贴出全文。
 
 限制：
@@ -83,7 +88,7 @@ TOOL_SPECS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "读取授权工作区里的文本文件。",
+            "description": "读取授权工作区里的文件。支持文本、Word、Excel 和 PDF。办公文件返回提取出的文字。",
             "parameters": {
                 "type": "object",
                 "properties": {"path": {"type": "string", "description": "相对路径"}},
@@ -107,18 +112,23 @@ TOOL_SPECS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "请求把 Markdown 写入工作区。真正落盘前会请用户确认，覆盖也要确认。",
+            "description": "请求把文件写入工作区。支持 .md、.txt、.docx、.xlsx、.pdf。真正落盘前会请用户确认，覆盖也要确认。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "相对路径，报告用 .md"},
-                    "content": {"type": "string", "description": "完整 Markdown 正文"},
+                    "path": {"type": "string", "description": "相对路径，例如 会议纪要.md、说明.docx、清单.xlsx、纪要.pdf"},
+                    "content": {"type": "string", "description": "Markdown 或 PDF、Word 的正文。写 xlsx 时可以改用 sheets"},
+                    "sheets": {
+                        "type": "array",
+                        "description": "写 xlsx 时使用。每项含 name 和 rows（二维数组）",
+                        "items": {"type": "object"},
+                    },
                     "also_docx": {
                         "type": "boolean",
-                        "description": "为 true 时建议同时导出同名 docx，仍需用户确认",
+                        "description": "为 true 时，给 Markdown 同时导出同名 docx，仍需用户确认",
                     },
                 },
-                "required": ["path", "content"],
+                "required": ["path"],
             },
         },
     },
@@ -147,6 +157,9 @@ class Task:
         workspace,
         allowlist: str,
         model_timeout: float = 90,
+        temperature: float = 0.2,
+        workspace_name: str = "",
+        on_change=None,
     ):
         self.id = uuid.uuid4().hex
         self.text = text
@@ -155,6 +168,7 @@ class Task:
         self.model = model
         self.base_url = base_url
         self.api_key = api_key
+        self.temperature = temperature
         self._workspace = workspace
         self.deliverable_roots: dict[str, Path] = {}
         self.allowlist = allowlist
@@ -183,7 +197,80 @@ class Task:
         self.write_attempted = False
         self.writing = False
         self._seq = 0
+        self.on_change = on_change
+        self.history_error = ""
+        self.workspace_name = workspace_name
+        self._offer_blob: bytes | None = None
+        self._offer_extra: dict[str, bytes] = {}
+        try:
+            self.workspace_path = str(self.workspace)
+        except Exception:
+            self.workspace_path = ""
         self.add_event("user", content=text)
+
+    @classmethod
+    def from_record(cls, record: dict, workspace, on_change=None) -> "Task":
+        task = cls.__new__(cls)
+        text = str(record.get("text") or "")
+        task.id = str(record.get("id") or uuid.uuid4().hex)
+        task.text = text
+        task.title = str(record.get("title") or "任务")
+        task.model = str(record.get("model") or DEFAULT_MODEL)
+        task.base_url = str(record.get("base_url") or DEFAULT_BASE_URL)
+        task.api_key = ""
+        try:
+            task.temperature = float(record.get("temperature") if record.get("temperature") is not None else 0.2)
+        except (TypeError, ValueError):
+            task.temperature = 0.2
+        task._workspace = workspace
+        roots = record.get("deliverable_roots") if isinstance(record.get("deliverable_roots"), dict) else {}
+        task.deliverable_roots = {str(key): Path(value) for key, value in roots.items()}
+        task.allowlist = str(record.get("allowlist") or "")
+        try:
+            task.model_timeout = float(record.get("model_timeout") or 90)
+        except (TypeError, ValueError):
+            task.model_timeout = 90
+        task.status = str(record.get("status") or "answered")
+        task.phase = str(record.get("phase") or "delivering")
+        task.plan = [str(item) for item in record.get("plan") or [] if str(item).strip()]
+        task.events = [item for item in record.get("events") or [] if isinstance(item, dict)]
+        user_texts = record.get("user_texts")
+        task.user_texts = [str(item) for item in user_texts] if isinstance(user_texts, list) and user_texts else ([text] if text else [])
+        messages = record.get("messages")
+        if not isinstance(messages, list) or not messages:
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": text},
+            ]
+        task.messages = messages
+        task.pending = None
+        task.confirm_event = threading.Event()
+        task.confirm_result = None
+        task.deliverables = [str(item) for item in record.get("deliverables") or []]
+        task.error = record.get("error") if isinstance(record.get("error"), dict) else None
+        task.created_at = str(record.get("created_at") or "")
+        task.lock = threading.Lock()
+        task.tools_rejected = bool(record.get("tools_rejected"))
+        try:
+            task.turns = int(record.get("turns") or 0)
+        except (TypeError, ValueError):
+            task.turns = 0
+        task.thread = None
+        task.inflight = False
+        task.cancel_requested = False
+        task.write_attempted = bool(record.get("write_attempted"))
+        task.writing = False
+        try:
+            task._seq = int(record.get("seq") or len(task.events))
+        except (TypeError, ValueError):
+            task._seq = len(task.events)
+        task.on_change = on_change
+        task.history_error = ""
+        task.workspace_name = str(record.get("workspace_name") or "")
+        task.workspace_path = str(record.get("workspace_path") or "")
+        task._offer_blob = None
+        task._offer_extra = {}
+        return task
 
     @property
     def workspace(self) -> Path:
@@ -205,7 +292,8 @@ class Task:
             self._seq += 1
             event = {"id": self._seq, "kind": kind, "at": time.strftime("%H:%M:%S"), **fields}
             self.events.append(event)
-            return event
+        self._changed()
+        return event
 
     def set_phase(self, phase: str) -> None:
         with self.lock:
@@ -214,10 +302,48 @@ class Task:
             self.phase = phase
         self.add_event("phase", phase=phase)
 
+    def _changed(self) -> None:
+        callback = getattr(self, "on_change", None)
+        if callback is None:
+            return
+        try:
+            callback(self)
+        except Exception as exc:
+            self.history_error = str(exc)
+
+    def to_record(self) -> dict:
+        with self.lock:
+            return {
+                "id": self.id,
+                "title": self.title,
+                "text": self.text,
+                "model": self.model,
+                "base_url": self.base_url,
+                "temperature": self.temperature,
+                "status": self.status,
+                "phase": self.phase,
+                "plan": list(self.plan),
+                "events": copy.deepcopy(self.events),
+                "messages": copy.deepcopy(self.messages),
+                "user_texts": list(self.user_texts),
+                "deliverables": list(self.deliverables),
+                "deliverable_roots": {key: str(value) for key, value in self.deliverable_roots.items()},
+                "error": copy.deepcopy(self.error) if self.error else None,
+                "turns": self.turns,
+                "created_at": self.created_at,
+                "write_attempted": self.write_attempted,
+                "tools_rejected": self.tools_rejected,
+                "seq": self._seq,
+                "workspace_path": self.workspace_path,
+                "workspace_name": self.workspace_name,
+                "allowlist": self.allowlist,
+                "model_timeout": self.model_timeout,
+            }
+
     def to_public(self) -> dict:
         with self.lock:
             deliverables = list(self.deliverables)
-            pending = dict(self.pending) if self.pending else None
+            pending = _public_pending(self.pending)
             events = [dict(item) for item in self.events]
             plan = list(self.plan)
             error = dict(self.error) if self.error else None
@@ -236,6 +362,9 @@ class Task:
                 "turns": self.turns,
                 "inflight": self.inflight,
                 "created_at": self.created_at,
+                "workspace_name": self.workspace_name,
+                "workspace_path": self.workspace_path,
+                "history_error": self.history_error,
             }
         fallback = self.workspace
         files = []
@@ -258,7 +387,18 @@ class Task:
                 "created_at": self.created_at,
                 "turns": self.turns,
                 "inflight": self.inflight,
+                "workspace_name": self.workspace_name,
+                "workspace_path": self.workspace_path,
+                "artifacts": list(self.deliverables),
             }
+
+
+def _public_pending(pending: dict | None) -> dict | None:
+    if not pending:
+        return None
+    shown = dict(pending)
+    shown.pop("content_bytes", None)
+    return shown
 
 
 def status_label(status: str, phase: str) -> str:
@@ -266,6 +406,8 @@ def status_label(status: str, phase: str) -> str:
         return "等待你确认写入"
     if status == "cancelled":
         return "已取消"
+    if status == "interrupted":
+        return "上次没跑完"
     if status == "error":
         return "出错了"
     if status == "delivered":
@@ -282,17 +424,47 @@ def status_label(status: str, phase: str) -> str:
 
 
 def _preview(roots: dict, deliverables: list[str], fallback: Path) -> dict | None:
-    names = [name for name in deliverables if name.lower().endswith(".md")]
-    if not names:
-        return None
-    rel = names[-1]
+    for rel in reversed(deliverables):
+        found = _preview_one(roots, rel, fallback)
+        if found is not None:
+            return found
+    return None
+
+
+def _preview_one(roots: dict, rel: str, fallback: Path) -> dict | None:
     path = Path(roots.get(rel, fallback)) / rel
     if not path.is_file():
         return None
-    text = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    if suffix in office_files.OFFICE_SUFFIXES:
+        try:
+            described = office_files.describe_file(path)
+        except office_files.OfficeError as exc:
+            return {
+                "name": rel,
+                "content": "",
+                "format": suffix.lstrip("."),
+                "format_label": office_files.LABELS.get(suffix, "文件"),
+                "note": str(exc),
+                "blocks": [],
+            }
+        described["name"] = rel
+        return described
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in data:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
     if len(text) > 20_000:
         text = text[:20_000] + "\n…"
-    return {"name": rel, "content": text}
+    kind = "markdown" if suffix == ".md" else "text"
+    label = "Markdown" if suffix == ".md" else "文本"
+    return {"name": rel, "content": text, "format": kind, "format_label": label, "blocks": []}
 
 
 def normalize_base_url(url: str) -> str:
@@ -318,10 +490,11 @@ def resolve_key(provided: str, environ_key: str) -> str:
     return key
 
 
-def resolve_model(name: str) -> str:
+def resolve_model(name: str, allowed: tuple[str, ...] | None = None) -> str:
+    choices = tuple(allowed) if allowed else MODELS
     chosen = (name or "").strip() or DEFAULT_MODEL
-    if chosen not in MODELS:
-        raise ConfigError("模型只能选 deepseek-flash 或 glm-4。")
+    if chosen not in choices:
+        raise ConfigError(f"模型「{chosen}」还没配置。可选 deepseek-flash 或 glm-4，也可以在页面上添加。")
     return chosen
 
 
@@ -355,6 +528,7 @@ def run_task(task: Task, confirm_timeout: float = 600, client: OpenAI | None = N
         with task.lock:
             task.inflight = False
             task.writing = False
+        task._changed()
 
 
 def _run(task: Task, confirm_timeout: float, client: OpenAI | None) -> None:
@@ -362,16 +536,25 @@ def _run(task: Task, confirm_timeout: float, client: OpenAI | None) -> None:
         return
     task.turns += 1
     task.set_phase("planning")
+    with task.lock:
+        run_model = task.model
+        run_temperature = task.temperature
+        run_base = task.base_url
+        run_key = task.api_key
+        try:
+            task.workspace_path = str(task.workspace)
+        except Exception:
+            pass
     owned = client or OpenAI(
-        base_url=task.base_url,
-        api_key=task.api_key,
+        base_url=run_base,
+        api_key=run_key,
         timeout=task.model_timeout,
         max_retries=0,
     )
     for _round in range(MAX_ROUNDS):
         if _halt_if_cancelled(task):
             return
-        message = _complete(owned, task)
+        message = _complete(owned, task, run_model, run_temperature)
         if _halt_if_cancelled(task):
             return
         calls, final_text = interpret(message)
@@ -449,22 +632,24 @@ def _finish(task: Task) -> None:
     """一轮结束时才定状态。有文件落盘才是已交付，不能因为模型回了话就当成交付。"""
     with task.lock:
         task.pending = None
+        task._offer_blob = None
+        task._offer_extra = {}
         if task.cancel_requested:
             task.status = "cancelled"
-            return
-        if task.deliverables:
+        elif task.deliverables:
             task.status = "delivered"
         elif task.write_attempted:
             task.status = "no_file"
         else:
             task.status = "answered"
+    task._changed()
 
 
-def _complete(client: OpenAI, task: Task):
+def _complete(client: OpenAI, task: Task, model_name: str | None = None, temperature: float | None = None):
     kwargs = {
-        "model": task.model,
+        "model": model_name or task.model,
         "messages": task.messages,
-        "temperature": 0.2,
+        "temperature": task.temperature if temperature is None else temperature,
         "max_tokens": 4096,
     }
     if not task.tools_rejected:
@@ -517,6 +702,7 @@ def _record_partial(task: Task, written: list[str], root: Path | None = None) ->
                 task.deliverables.remove(item)
             task.deliverables.append(item)
             task.deliverable_roots[item] = folder
+    task._changed()
 
 
 def _dispatch(task: Task, call: Call, confirm_timeout: float) -> str:
@@ -589,13 +775,21 @@ def _normalize_newlines(content: str) -> str:
 
 
 def _write_manifest(workspace, rel: str, target: Path) -> list[dict]:
-    kind = "docx" if target.suffix.lower() == ".docx" else "text"
+    suffix = target.suffix.lower()
+    if suffix == ".docx":
+        kind = "docx"
+    elif suffix == ".xlsx":
+        kind = "xlsx"
+    elif suffix == ".pdf":
+        kind = "pdf"
+    else:
+        kind = "text"
     files = [{
         "path": rel,
         "action": "overwrite" if target.exists() else "create",
         "kind": kind,
     }]
-    if kind == "docx":
+    if kind != "text":
         return files
     docx_rel = Path(rel).with_suffix(".docx").as_posix()
     try:
@@ -619,7 +813,7 @@ def _write(task: Task, args: dict, confirm_timeout: float) -> str:
     content = args.get("content")
     if not isinstance(content, str):
         content = "" if content is None else str(content)
-    # 确认框里的全文就是稍后落盘的正文。先定稿，保存时不再生成一版。
+    # 确认框里看到的就是稍后落盘的那一份。先定稿，保存时不再生成一版。
     # 文件夹也在这一刻定下来。确认之后就写到这个目录，即使设置又被改过。
     content = _normalize_newlines(content)
     root = task.workspace
@@ -629,18 +823,50 @@ def _write(task: Task, args: dict, confirm_timeout: float) -> str:
     except tools.ToolError as exc:
         task.add_event("tool", name="write_file", status="error", summary=str(exc))
         return str(exc)
-    if not content.strip():
-        task.add_event("tool", name="write_file", status="error", summary="内容是空的，没有写入")
-        return "内容是空的，没有写入。"
-    if len(content) > 200_000:
-        task.add_event("tool", name="write_file", status="error", summary="内容太长，没有写入")
-        return "内容超过 20 万字，没有写入。"
 
-    files = _write_manifest(root, rel, target)
+    suffix = target.suffix.lower()
+    offer_blob: bytes | None = None
+    offer_extra: dict[str, bytes] = {}
+    blocks: list[dict] = []
+    note = ""
+    format_label = ""
+    binary = suffix in office_files.OFFICE_SUFFIXES
+    if binary:
+        try:
+            artifact = office_files.build(suffix, content, args.get("sheets"))
+        except office_files.OfficeError as exc:
+            task.add_event("tool", name="write_file", status="error", summary=str(exc))
+            return str(exc)
+        offer_blob = artifact.data
+        shown = artifact.preview
+        blocks = artifact.blocks
+        note = artifact.note
+        format_label = artifact.label
+        files = _write_manifest(root, rel, target)
+        suggest_docx = False
+    else:
+        if not content.strip():
+            task.add_event("tool", name="write_file", status="error", summary="内容是空的，没有写入")
+            return "内容是空的，没有写入。"
+        if len(content) > 200_000:
+            task.add_event("tool", name="write_file", status="error", summary="内容太长，没有写入")
+            return "内容超过 20 万字，没有写入。"
+        files = _write_manifest(root, rel, target)
+        shown = content
+        suggest_docx = suffix not in office_files.OFFICE_SUFFIXES and (
+            bool(args.get("also_docx")) or rel.lower().endswith(".md")
+        )
+        if suggest_docx:
+            docx_rel = next((item["path"] for item in files if item.get("optional")), "")
+            if docx_rel:
+                try:
+                    offer_extra[docx_rel] = office_files.build_docx_bytes(content)
+                except office_files.OfficeError as exc:
+                    suggest_docx = False
+                    files = [item for item in files if not item.get("optional")]
+                    note = f"Word 这次没有一起准备：{exc}"
+
     overwrite = target.exists()
-    suggest_docx = target.suffix.lower() != ".docx" and (
-        bool(args.get("also_docx")) or rel.lower().endswith(".md")
-    )
     created = [item["path"] for item in files if item["action"] == "create" and not item.get("optional")]
     covered = [item["path"] for item in files if item["action"] == "overwrite" and not item.get("optional")]
     summary = []
@@ -657,30 +883,41 @@ def _write(task: Task, args: dict, confirm_timeout: float) -> str:
     pending = {
         "path": rel,
         "overwrite": overwrite,
-        "content": content,
-        "preview": content,
+        "content": shown,
+        "preview": shown,
         "truncated": False,
-        "chars": len(content),
+        "chars": len(shown),
         "also_docx": suggest_docx,
         "files": files,
         "workspace": str(root),
+        "binary": binary,
+        "format": suffix.lstrip(".") if binary else ("markdown" if rel.lower().endswith(".md") else "text"),
+        "format_label": format_label or ("Markdown" if rel.lower().endswith(".md") else "文本"),
+        "blocks": blocks,
+        "note": note,
+        "bytes": len(offer_blob) if offer_blob is not None else len(shown.encode("utf-8")),
     }
     with task.lock:
         if task.cancel_requested:
             cancelled_early = True
+            task._offer_blob = None
+            task._offer_extra = {}
         else:
             task.confirm_event.clear()
             task.confirm_result = None
+            task._offer_blob = offer_blob
+            task._offer_extra = offer_extra
             task.pending = pending
             task.status = "awaiting_confirmation"
             cancelled_early = False
+    task._changed()
     if cancelled_early:
         event["status"] = "cancelled"
         event["summary"] = "已取消，文件没有改动。"
         return "已取消，文件没有改动。"
 
     signaled = task.confirm_event.wait(confirm_timeout)
-    decision_kind, saved_path, saved_content, also_docx, saved_root = _take_write_decision(task, signaled)
+    decision_kind, saved_path, saved_content, also_docx, saved_root, saved_blob, saved_extra = _take_write_decision(task, signaled)
     if decision_kind != "write":
         if decision_kind == "cancelled":
             reason = "已取消，文件没有改动。"
@@ -695,12 +932,16 @@ def _write(task: Task, args: dict, confirm_timeout: float) -> str:
         return reason
 
     try:
-        written = tools.write_file(
-            saved_root,
-            saved_path,
-            saved_content,
-            also_docx=also_docx,
-        )
+        if isinstance(saved_blob, (bytes, bytearray)):
+            written = [tools.write_bytes(saved_root, saved_path, bytes(saved_blob))]
+        else:
+            written = tools.write_file(saved_root, saved_path, saved_content, also_docx=False)
+        if also_docx and saved_extra:
+            for extra_rel, extra_data in saved_extra.items():
+                try:
+                    written.append(tools.write_bytes(saved_root, extra_rel, extra_data))
+                except tools.ToolError as exc:
+                    raise tools.ToolError(f"Markdown 已写入 {written[0]}。Word 没有生成：{exc}", written) from exc
     except tools.ToolError as exc:
         _record_partial(task, exc.written, saved_root)
         event["status"] = "error"
@@ -716,31 +957,46 @@ def _write(task: Task, args: dict, confirm_timeout: float) -> str:
 
 
 def _take_write_decision(task: Task, signaled: bool):
-    """在同一把锁里决定写不写。确认到的是等待前冻结的正文，取消则一份都不写。"""
+    """在同一把锁里决定写不写。确认到的是等待前冻结的正文或字节，取消则一份都不写。"""
     with task.lock:
         decision = dict(task.confirm_result or {})
         payload = task.pending if isinstance(task.pending, dict) else None
         content = payload.get("content") if payload else None
         path = payload.get("path") if payload else None
         workspace_text = payload.get("workspace") if payload else None
+        blob = task._offer_blob
+        extra = dict(task._offer_extra)
+        binary = bool(payload.get("binary")) if payload else False
         cancelled = bool(task.cancel_requested or decision.get("cancelled"))
         approved = bool(signaled and decision.get("approved") and not cancelled)
-        can_write = approved and isinstance(content, str) and isinstance(path, str) and bool(path)
+        can_write = approved and isinstance(path, str) and bool(path) and (
+            (binary and isinstance(blob, (bytes, bytearray))) or (not binary and isinstance(content, str))
+        )
         task.pending = None
+        task._offer_blob = None
+        task._offer_extra = {}
         if can_write:
             task.writing = True
             if task.status == "awaiting_confirmation":
                 task.status = "running"
-            return "write", path, content, _as_bool(decision.get("also_docx")), _folder_from_pending(task, workspace_text)
+            return (
+                "write",
+                path,
+                content if isinstance(content, str) else "",
+                _as_bool(decision.get("also_docx")),
+                _folder_from_pending(task, workspace_text),
+                blob if binary else None,
+                extra if _as_bool(decision.get("also_docx")) else {},
+            )
         task.writing = False
         if cancelled:
             task.status = "cancelled"
-            return "cancelled", None, None, False, None
+            return "cancelled", None, None, False, None, None, {}
         if task.status == "awaiting_confirmation":
             task.status = "running"
         if not signaled:
-            return "timeout", None, None, False, None
-        return "rejected", None, None, False, None
+            return "timeout", None, None, False, None, None, {}
+        return "rejected", None, None, False, None, None, {}
 
 
 def _folder_from_pending(task: Task, workspace_text) -> Path:
@@ -968,7 +1224,7 @@ def classify_error(exc: Exception) -> tuple[str, str, str]:
             return (
                 "model",
                 "网关没有这个接口或模型。",
-                "地址要带到 /v1。模型用 deepseek-flash 或 glm-4，并确认渠道里已经接上了。",
+                "地址要带到 /v1。默认有 deepseek-flash 和 glm-4，页面上添加的名字也要和渠道里的一致。",
             )
         return (
             "gateway",

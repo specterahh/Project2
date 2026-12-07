@@ -18,12 +18,33 @@ hiddenimports = [
     "agent_loop",
     "tools",
     "workspace_config",
+    "office_files",
+    "task_store",
+    "models_config",
     "docx",
     "docx.oxml",
     "docx.oxml.ns",
     "lxml",
     "lxml.etree",
+    "openpyxl",
+    "pypdf",
+    "reportlab",
+    "reportlab.pdfbase",
+    "reportlab.pdfbase.cidfonts",
+    "reportlab.pdfbase.ttfonts",
+    "reportlab.pdfgen",
+    "reportlab.platypus",
 ]
+
+try:
+    from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+    hiddenimports += collect_submodules("reportlab")
+    hiddenimports += collect_submodules("openpyxl")
+    hiddenimports += collect_submodules("pypdf")
+    datas += collect_data_files("reportlab")
+except Exception:
+    pass
 
 a = Analysis(
     ["app.py"],
