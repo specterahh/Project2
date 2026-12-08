@@ -23,7 +23,7 @@ python -m PyInstaller --noconfirm --clean 办公助手.spec
 if errorlevel 1 goto build_fail
 
 echo.
-echo 打包完成：dist\办公助手.exe
+echo 打包完成：dist\运行客户端.exe
 echo 把这个 exe 拷到要运行的目录，双击即可。不要把 dist、build 或 exe 提交到 git。
 echo.
 pause

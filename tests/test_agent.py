@@ -1075,6 +1075,13 @@ class ProjectFileTests(unittest.TestCase):
         self.assertIn("static", spec)
         self.assertIn("示例-会议记录.txt", spec)
         self.assertIn("console=True", spec)
+        self.assertIn('name="运行客户端"', spec)
+        self.assertIn("运行客户端.exe", readme)
+        self.assertIn("运行客户端.exe", bat_text)
+        self.assertIn("https://github.com/specterahh/Project2/releases/tag/v2026.12.08", readme)
+        update_log = (ROOT / "更新记录.md").read_text(encoding="utf-8")
+        self.assertIn("v2026.12.08", update_log)
+        self.assertIn("运行客户端.exe", update_log)
         self.assertNotIn("Docker", spec)
         for module in ("tool_registry", "office_files", "task_store"):
             self.assertIn(module, spec)
