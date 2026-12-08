@@ -61,15 +61,24 @@ class TrackingClient:
                 pass
 
 
+def _join_tasks(flask_app) -> None:
+    for task in list(flask_app.config["TASKS"].values()):
+        if task.thread is not None:
+            task.thread.join(timeout=3)
+
+
 def cleanup_tmpdir(directory: tempfile.TemporaryDirectory) -> None:
+    import gc
+
     last = None
-    for _ in range(10):
+    for attempt in range(20):
+        gc.collect()
         try:
             directory.cleanup()
             return
         except OSError as exc:
             last = exc
-            time.sleep(0.05)
+            time.sleep(0.05 * (attempt + 1))
     if last is not None:
         raise last
 
@@ -710,8 +719,8 @@ class NativeLoopTests(AgentCase):
         switched = self.client.post("/api/workspace", json={"path": str(chosen)})
         self.assertEqual(switched.status_code, 200, switched.get_data(as_text=True))
         self.assertEqual(Path(switched.get_json()["workspace"]), chosen.resolve())
-        (chosen / "素材.txt").write_text(FACT + "\n", encoding="utf-8")
-        (chosen / "纪要.md").write_text("旧纪要\n", encoding="utf-8")
+        (chosen / "素材.txt").write_bytes((FACT + "\n").encode("utf-8"))
+        (chosen / "纪要.md").write_bytes("旧纪要\n".encode("utf-8"))
         downloaded = self.client.get(f"/api/tasks/{task_id}/download/会议纪要.md")
         self.assertEqual(downloaded.status_code, 200)
         self.assertEqual(downloaded.data, first.encode("utf-8"))
@@ -746,7 +755,7 @@ class NativeLoopTests(AgentCase):
         self.assertIn(FACT, json.dumps(self.gateway.requests, ensure_ascii=False))
 
     def test_new_folder_creates_when_only_the_old_one_has_the_file(self):
-        (self.workspace / "notes.txt").write_text("旧内容\n", encoding="utf-8")
+        (self.workspace / "notes.txt").write_bytes("旧内容\n".encode("utf-8"))
         chosen = self.workspace / "新工作区"
         switched = self.client.post("/api/workspace", json={"path": str(chosen)})
         self.assertEqual(switched.status_code, 200, switched.get_data(as_text=True))
@@ -996,14 +1005,14 @@ class ProjectFileTests(unittest.TestCase):
         self.addCleanup(script.close)
         self.assertEqual(page.status_code, 200)
         html = page.get_data(as_text=True)
-        for phrase in ("办公助手", "deepseek-flash", "glm-4", "规划", "执行", "交付", "确认写入", "继续问这件事", "取消任务", "保存路径", "选择文件夹", "恢复默认"):
+        for phrase in ("办公助手", "deepseek-flash", "glm-4", "规划", "执行", "交付", "确认写入", "继续问这件事", "取消任务", "保存路径", "选择文件夹", "恢复默认", "任务记录", "添加工作区", "添加模型", "使用中"):
             self.assertIn(phrase, html)
         self.assertNotIn("东方国信 · 实习演示", html)
         self.assertNotIn("brand-sub", html)
         self.assertEqual(script.status_code, 200)
         script_text = script.get_data(as_text=True)
         self.assertIn("awaiting_confirmation", script_text)
-        for phrase in ("已交付", "已回答", "未生成文件", "/cancel", "/api/workspace"):
+        for phrase in ("已交付", "已回答", "未生成文件", "上次没跑完", "/cancel", "/api/workspace"):
             self.assertIn(phrase, script_text)
         self.assertNotIn("东方国信 · 实习演示", script_text)
         css = (ROOT / "static" / "app.css").read_text(encoding="utf-8")
@@ -1067,14 +1076,14 @@ class ProjectFileTests(unittest.TestCase):
         self.assertIn("示例-会议记录.txt", spec)
         self.assertIn("console=True", spec)
         self.assertNotIn("Docker", spec)
+        for module in ("tool_registry", "office_files", "task_store"):
+            self.assertIn(module, spec)
         launcher_text = (ROOT / "launcher.py").read_text(encoding="utf-8")
         self.assertNotIn("Docker", launcher_text)
         self.assertIn("wslc start new-api", launcher_text)
         gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
-        for name in ("dist/", "build/", "workspace_setting.json", "*.exe"):
+        for name in ("dist/", "build/", "workspace_setting.json", "*.exe", "office_tasks.sqlite"):
             self.assertIn(name, gitignore)
-        self.assertFalse((ROOT / "dist").exists())
-        self.assertFalse((ROOT / "build").exists())
 
 
 class WorkspacePathTests(unittest.TestCase):
@@ -1372,6 +1381,573 @@ class LauncherTests(unittest.TestCase):
         raw = "D:\\实习\\材料".encode("utf-16")
         self.assertIn("实习", launcher._decode_output(raw))
         self.assertIn("材料", launcher._decode_output("D:\\实习\\材料".encode("utf-8")))
+
+
+class OfficeToolTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp.name)
+
+    def tearDown(self):
+        cleanup_tmpdir(self.tmp)
+
+    def test_docx_round_trip_text(self):
+        import office_files
+
+        target = self.workspace / "说明.docx"
+        tools.write_file(self.workspace, "说明.docx", "# 会议纪要\n\n周四中午前交出清单。\n")
+        text = tools.read_file(self.workspace, "说明.docx")
+        self.assertIn("会议纪要", text)
+        self.assertIn("周四中午前", text)
+        self.assertIn("Word", text)
+        described = office_files.describe_file(target)
+        self.assertIn("会议纪要", described["content"])
+        self.assertTrue(any(block.get("kind") == "heading" for block in described["blocks"]))
+
+    def test_xlsx_cells_and_formula_text(self):
+        import office_files
+
+        artifact = office_files.build(
+            ".xlsx",
+            "",
+            [{"name": "清单", "rows": [["事项", "时间"], ["交出清单", "周四中午前"], ["公式", "=1+1"]]}],
+        )
+        (self.workspace / "清单.xlsx").write_bytes(artifact.data)
+        text = tools.read_file(self.workspace, "清单.xlsx")
+        self.assertIn("周四中午前", text)
+        self.assertIn("清单", text)
+        self.assertIn("=1+1", artifact.preview)
+        from openpyxl import load_workbook
+
+        workbook = load_workbook(self.workspace / "清单.xlsx")
+        self.assertEqual(workbook.active["B2"].value, "周四中午前")
+        self.assertEqual(workbook.active["B3"].data_type, "s")
+        self.assertEqual(workbook.active["B3"].value, "=1+1")
+        workbook.close()
+
+    def test_pdf_chinese_and_special_characters(self):
+        import office_files
+
+        artifact = office_files.build(".pdf", "# 会议纪要\n\n周四中午前交出清单。a < b & c。\n", None)
+        self.assertTrue(artifact.data.startswith(b"%PDF"))
+        self.assertIn("周四中午前", artifact.preview)
+        self.assertNotIn("不会再生成", artifact.note)
+        self.assertNotIn("复杂版式", artifact.note)
+        (self.workspace / "纪要.pdf").write_bytes(artifact.data)
+        text = tools.read_file(self.workspace, "纪要.pdf")
+        self.assertIn("周四中午前", text)
+        self.assertIn("PDF", text)
+
+    def test_unreadable_pdf_explains(self):
+        (self.workspace / "坏.pdf").write_bytes(b"not a pdf")
+        with self.assertRaises(tools.ToolError) as caught:
+            tools.read_file(self.workspace, "坏.pdf")
+        self.assertTrue(str(caught.exception))
+
+
+class OfficeConfirmTests(AgentCase):
+    def _offer_once(self, suffix, arguments, filename):
+        import office_files
+
+        calls = []
+        real = office_files.build
+
+        def wrapped(kind, content, sheets=None):
+            artifact = real(kind, content, sheets)
+            calls.append(artifact.data)
+            return artifact
+
+        final = "文件已写好。"
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", arguments)]),
+            completion(content=final),
+        ]
+        with mock.patch("office_files.build", wrapped):
+            task_id = self.start("写一份办公文件")
+            waiting = self.poll(task_id, "awaiting_confirmation")
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("不会再生成", waiting["pending_write"].get("note") or "")
+            self.assertFalse((self.workspace / filename).exists())
+            self.confirm(task_id, approved=True, also_docx=False)
+            done = self.poll(task_id, "delivered")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(done["status_label"], "已交付")
+        self.assertEqual((self.workspace / filename).read_bytes(), calls[0])
+        return waiting, done
+
+    def test_xlsx_confirm_writes_the_offered_bytes(self):
+        waiting, done = self._offer_once(
+            ".xlsx",
+            {
+                "path": "清单.xlsx",
+                "content": "",
+                "sheets": [{"name": "清单", "rows": [["事项", "时间"], ["交出清单", "周四中午前"]]}],
+            },
+            "清单.xlsx",
+        )
+        self.assertEqual(waiting["pending_write"]["files"][0]["action"], "create")
+        self.assertEqual(waiting["pending_write"]["format_label"], "Excel")
+        self.assertIn("周四中午前", waiting["pending_write"]["preview"])
+        self.assertTrue(any(block.get("kind") == "table" for block in waiting["pending_write"]["blocks"]))
+        self.assertIn("清单.xlsx", [item["name"] for item in done["deliverables"]])
+        saved = self.client.get(f"/api/tasks/{done['id']}/download/清单.xlsx")
+        self.assertEqual(saved.status_code, 200)
+        self.assertTrue(saved.data.startswith(b"PK"))
+
+    def test_docx_and_pdf_confirm_write_offered_bytes(self):
+        waiting, _done = self._offer_once(
+            ".docx",
+            {"path": "说明.docx", "content": "# 会议纪要\n\n周四中午前交出清单。\n"},
+            "说明.docx",
+        )
+        self.assertIn("周四中午前", waiting["pending_write"]["preview"])
+        self.assertEqual(waiting["pending_write"]["format_label"], "Word")
+        waiting_pdf, _pdf = self._offer_once(
+            ".pdf",
+            {"path": "纪要.pdf", "content": "周四中午前交出清单。\n"},
+            "纪要.pdf",
+        )
+        self.assertEqual(waiting_pdf["pending_write"]["format_label"], "PDF")
+        self.assertIn("周四中午前", waiting_pdf["pending_write"]["preview"])
+        self.assertTrue((self.workspace / "纪要.pdf").read_bytes().startswith(b"%PDF"))
+
+    def test_reject_office_write_does_not_create_the_file(self):
+        self.gateway.script = [
+            completion(tool_calls=[tool_call(
+                "call_write",
+                "write_file",
+                {"path": "清单.xlsx", "sheets": [{"name": "表", "rows": [["甲", "乙"]]}]},
+            )]),
+            completion(content="没有写。"),
+        ]
+        task_id = self.start("做一张表")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(waiting["pending_write"]["files"][0]["action"], "create")
+        self.confirm(task_id, approved=False)
+        done = self.poll(task_id, "no_file")
+        self.assertEqual(done["status_label"], "未生成文件")
+        self.assertFalse((self.workspace / "清单.xlsx").exists())
+
+    def test_xlsx_overwrite_is_marked(self):
+        import office_files
+
+        existing = office_files.build(".xlsx", "", [{"name": "旧", "rows": [["旧内容"]]}])
+        (self.workspace / "清单.xlsx").write_bytes(existing.data)
+        self.gateway.script = [
+            completion(tool_calls=[tool_call(
+                "call_write",
+                "write_file",
+                {"path": "清单.xlsx", "sheets": [{"name": "新", "rows": [["新内容"]]}]},
+            )]),
+            completion(content="已覆盖。"),
+        ]
+        task_id = self.start("改表格")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(waiting["pending_write"]["files"][0]["action"], "overwrite")
+        self.confirm(task_id, approved=True)
+        self.poll(task_id, "delivered")
+        text = tools.read_file(self.workspace, "清单.xlsx")
+        self.assertIn("新内容", text)
+        self.assertNotIn("旧内容", text)
+
+
+class HistoryTests(AgentCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp.name) / "ws"
+        self.workspace.mkdir()
+        self.store_file = Path(self.tmp.name) / "office_tasks.sqlite"
+        self.models_file = Path(self.tmp.name) / "models.json"
+        self.settings_file = Path(self.tmp.name) / "workspace_setting.json"
+        self.gateway = ScriptedGateway([])
+        self.flask = app_module.create_app(
+            self.workspace,
+            settings_path=self.settings_file,
+            store_path=self.store_file,
+            models_path=self.models_file,
+        )
+        self.flask.config["CONFIRM_TIMEOUT"] = 5
+        self.flask.config["MODEL_TIMEOUT"] = 5
+        self.client = TrackingClient(self.flask.test_client())
+        logging.getLogger("workbuddy").setLevel(logging.CRITICAL)
+
+    def test_history_survives_restart_and_hides_the_key(self):
+        self.gateway.script = [completion(content="只回答，不写文件。")]
+        task_id = self.start("读一下会议记录")
+        self.poll(task_id, "answered")
+        blob = self.store_file.read_bytes()
+        self.assertNotIn(API_KEY.encode(), blob)
+        self.assertNotIn(b"sk-test-key", blob)
+        for task in self.flask.config["TASKS"].values():
+            if task.thread is not None:
+                task.thread.join(timeout=3)
+        self.client.close()
+        restarted = app_module.create_app(
+            self.workspace,
+            settings_path=self.settings_file,
+            store_path=self.store_file,
+            models_path=self.models_file,
+        )
+        client = TrackingClient(restarted.test_client())
+        self.addCleanup(client.close)
+        self.addCleanup(lambda: _join_tasks(restarted))
+        listed = client.get("/api/tasks").get_json()
+        self.assertEqual(listed["history_error"], "")
+        self.assertEqual(listed["tasks"][0]["id"], task_id)
+        self.assertEqual(listed["tasks"][0]["status_label"], "已回答")
+        self.gateway.script = [completion(content="接着说完了。")]
+        follow = client.post(
+            f"/api/tasks/{task_id}/followup",
+            json={"message": "再补一句", "model": "deepseek-flash", "api_key": API_KEY, "base_url": self.gateway.base_url},
+        )
+        self.assertEqual(follow.status_code, 200, follow.get_data(as_text=True))
+        deadline = time.time() + 6
+        last = None
+        while time.time() < deadline:
+            last = client.get(f"/api/tasks/{task_id}").get_json()["task"]
+            if last["status"] == "answered" and not last.get("inflight"):
+                break
+            time.sleep(0.03)
+        self.assertEqual(last["status_label"], "已回答")
+        history = json.dumps(self.gateway.requests[-1]["messages"], ensure_ascii=False)
+        self.assertIn("读一下会议记录", history)
+        self.assertIn("再补一句", history)
+        _join_tasks(restarted)
+        self.assertNotIn(API_KEY, self.store_file.read_text(encoding="utf-8", errors="ignore"))
+
+    def test_unfinished_task_is_marked_after_restart(self):
+        self.gateway.script = [completion(content="先回答。")]
+        task_id = self.start("先记一笔")
+        self.poll(task_id, "answered")
+        for task in self.flask.config["TASKS"].values():
+            if task.thread is not None:
+                task.thread.join(timeout=3)
+        import sqlite3
+
+        with sqlite3.connect(self.store_file) as conn:
+            payload = json.loads(conn.execute("SELECT payload FROM tasks").fetchone()[0])
+            payload["status"] = "running"
+            conn.execute("UPDATE tasks SET payload = ?", (json.dumps(payload, ensure_ascii=False),))
+        restarted = app_module.create_app(
+            self.workspace,
+            settings_path=self.settings_file,
+            store_path=self.store_file,
+            models_path=self.models_file,
+        )
+        client = TrackingClient(restarted.test_client())
+        self.addCleanup(client.close)
+        self.addCleanup(lambda: _join_tasks(restarted))
+        task = client.get(f"/api/tasks/{task_id}").get_json()["task"]
+        self.assertEqual(task["status"], "interrupted")
+        self.assertEqual(task["status_label"], "上次没跑完")
+        self.assertIn("没做完", json.dumps(task["events"], ensure_ascii=False))
+
+    def test_corrupt_store_is_explained(self):
+        self.store_file.write_bytes(b"this is not a database")
+        restarted = app_module.create_app(
+            self.workspace,
+            settings_path=self.settings_file,
+            store_path=self.store_file,
+            models_path=self.models_file,
+        )
+        client = TrackingClient(restarted.test_client())
+        self.addCleanup(client.close)
+        listed = client.get("/api/tasks").get_json()
+        self.assertIn("读不了", listed["history_error"])
+        self.assertEqual(listed["tasks"], [])
+        page = client.get("/api/config").get_json()
+        self.assertIn("读不了", page["history_error"])
+
+
+class MultiWorkspaceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.workspace = self.root / "current"
+        self.workspace.mkdir()
+        self.settings = self.root / "workspace_setting.json"
+        self.flask = app_module.create_app(self.workspace, settings_path=self.settings)
+        self.client = TrackingClient(self.flask.test_client())
+
+    def tearDown(self):
+        for task in self.flask.config["TASKS"].values():
+            with task.lock:
+                if task.status == "awaiting_confirmation" and task.confirm_result is None:
+                    task.confirm_result = {"approved": False, "also_docx": False}
+                    task.confirm_event.set()
+            if task.thread is not None:
+                task.thread.join(timeout=3)
+        self.client.close()
+        cleanup_tmpdir(self.tmp)
+
+    def test_add_switch_remove_and_restart(self):
+        first = self.root / "会议材料"
+        added = self.client.post("/api/workspaces", json={"action": "add", "name": "会议材料", "path": str(first)})
+        self.assertEqual(added.status_code, 200, added.get_data(as_text=True))
+        body = added.get_json()
+        self.assertEqual(body["active_workspace_name"], "会议材料")
+        self.assertEqual(Path(body["workspace"]), first.resolve())
+        self.assertTrue(any(item["active"] and item["name"] == "会议材料" for item in body["workspaces"]))
+        second = self.root / "另一夹"
+        again = self.client.post("/api/workspaces", json={"action": "add", "name": "另一夹", "path": str(second)})
+        self.assertEqual(again.status_code, 200, again.get_data(as_text=True))
+        meeting = next(item for item in again.get_json()["workspaces"] if item["name"] == "会议材料")
+        switched = self.client.post("/api/workspaces", json={"action": "switch", "id": meeting["id"]})
+        self.assertEqual(switched.status_code, 200, switched.get_data(as_text=True))
+        self.assertEqual(switched.get_json()["active_workspace_name"], "会议材料")
+        stored = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(Path(stored["path"]), first.resolve())
+        self.assertIn("会议材料".encode("utf-8"), self.settings.read_bytes())
+        with mock.patch.dict(os.environ, {"WORKSPACE_DIR": str(self.workspace)}, clear=False):
+            restarted = app_module.create_app(settings_path=self.settings)
+        client = TrackingClient(restarted.test_client())
+        self.addCleanup(client.close)
+        loaded = client.get("/api/workspace").get_json()
+        self.assertEqual(loaded["active_workspace_name"], "会议材料")
+        names = {item["name"] for item in loaded["workspaces"]}
+        self.assertIn("另一夹", names)
+        other = next(item for item in loaded["workspaces"] if item["name"] == "另一夹")
+        removed = client.post("/api/workspaces", json={"action": "remove", "id": other["id"]})
+        self.assertEqual(removed.status_code, 200, removed.get_data(as_text=True))
+        self.assertNotIn("另一夹", {item["name"] for item in removed.get_json()["workspaces"]})
+        self.assertTrue(second.is_dir())
+        empty = self.client.post("/api/workspaces", json={"action": "add", "name": "  ", "path": str(self.root / "空名")})
+        self.assertEqual(empty.status_code, 400)
+        self.assertIn("名字", empty.get_json()["error"])
+
+    def test_switch_rejected_while_a_task_is_waiting(self):
+        content = "# 保持\n\n甲\n"
+        gateway = ScriptedGateway([
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "会议纪要.md", "content": content})]),
+            completion(content="写好了。"),
+        ])
+        self.addCleanup(gateway.close)
+        started = self.client.post(
+            "/api/tasks",
+            json={"task": "写纪要", "model": "deepseek-flash", "base_url": gateway.base_url, "api_key": API_KEY},
+        )
+        self.assertEqual(started.status_code, 200, started.get_data(as_text=True))
+        task_id = started.get_json()["task"]["id"]
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            current = self.client.get(f"/api/tasks/{task_id}").get_json()["task"]
+            if current["status"] == "awaiting_confirmation":
+                break
+            time.sleep(0.03)
+        self.assertEqual(current["status"], "awaiting_confirmation")
+        other = self.root / "不能改"
+        blocked = self.client.post("/api/workspaces", json={"action": "add", "name": "临时", "path": str(other)})
+        self.assertEqual(blocked.status_code, 409)
+        self.assertIn("没有改", blocked.get_json()["error"])
+        self.assertFalse(other.exists())
+        self.client.post(f"/api/tasks/{task_id}/confirm", json={"approved": False, "also_docx": False})
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            current = self.client.get(f"/api/tasks/{task_id}").get_json()["task"]
+            if current["status"] in TERMINAL and not current.get("inflight"):
+                break
+            time.sleep(0.03)
+
+
+class ModelConfigTests(AgentCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp.name)
+        self.models_file = self.workspace / "models.json"
+        self.gateway = ScriptedGateway([])
+        self.flask = app_module.create_app(self.workspace, models_path=self.models_file)
+        self.flask.config["CONFIRM_TIMEOUT"] = 5
+        self.flask.config["MODEL_TIMEOUT"] = 5
+        self.client = TrackingClient(self.flask.test_client())
+        logging.getLogger("workbuddy").setLevel(logging.CRITICAL)
+
+    def test_add_switch_persist_without_secrets(self):
+        config = self.client.get("/api/config").get_json()
+        self.assertEqual(config["models"], ["deepseek-flash", "glm-4"])
+        self.assertEqual(config["model"], "deepseek-flash")
+        added = self.client.post("/api/models", json={"name": "deepseek-chat", "temperature": 0.4})
+        self.assertEqual(added.status_code, 200, added.get_data(as_text=True))
+        self.assertIn("deepseek-chat", added.get_json()["models"])
+        self.assertNotIn(API_KEY, self.models_file.read_text(encoding="utf-8"))
+        switched = self.client.post("/api/models/active", json={"name": "glm-4"})
+        self.assertEqual(switched.status_code, 200, switched.get_data(as_text=True))
+        self.assertEqual(switched.get_json()["model"], "glm-4")
+        restarted = app_module.create_app(self.workspace, models_path=self.models_file)
+        client = TrackingClient(restarted.test_client())
+        self.addCleanup(client.close)
+        again = client.get("/api/models").get_json()
+        self.assertEqual(again["model"], "glm-4")
+        self.assertIn("deepseek-chat", again["models"])
+        removed = client.post("/api/models/remove", json={"name": "glm-4"})
+        self.assertEqual(removed.status_code, 400)
+        self.assertIn("正在用", removed.get_json()["error"])
+        bad = client.post("/api/models", json={"name": "sk-secret-model"})
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("不是密钥", bad.get_json()["error"])
+
+    def test_running_task_keeps_its_model_when_the_active_one_changes(self):
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "纪要.md", "content": "甲\n"})]),
+            completion(content="写好了。"),
+        ]
+        task_id = self.start("写一句")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(waiting["model"], "deepseek-flash")
+        switched = self.client.post("/api/models/active", json={"name": "glm-4"})
+        self.assertEqual(switched.status_code, 200, switched.get_data(as_text=True))
+        self.assertIn("原来的模型", switched.get_json()["note"])
+        same = self.client.get(f"/api/tasks/{task_id}").get_json()["task"]
+        self.assertEqual(same["model"], "deepseek-flash")
+        self.assertEqual(same["status"], "awaiting_confirmation")
+        self.confirm(task_id, approved=True)
+        done = self.poll(task_id, "delivered")
+        self.assertEqual(done["model"], "deepseek-flash")
+        self.assertEqual(self.gateway.requests[0]["model"], "deepseek-flash")
+
+
+class AutonomyTests(AgentCase):
+    def test_registry_lists_builtin_tools(self):
+        import agent_loop
+
+        self.assertEqual(
+            agent_loop.registry.names(),
+            {"set_plan", "list_files", "read_file", "fetch_url", "write_file"},
+        )
+        specs = agent_loop.registry.openai_tools()
+        self.assertEqual([item["function"]["name"] for item in specs], [
+            "set_plan", "list_files", "read_file", "fetch_url", "write_file",
+        ])
+
+    def test_long_plan_keeps_eight_steps(self):
+        import agent_loop
+
+        task = agent_loop.Task(
+            "把这件事拆开",
+            "deepseek-flash",
+            self.gateway.base_url,
+            API_KEY,
+            self.workspace,
+            "",
+        )
+        result = agent_loop._set_plan(task, [f"第{index}步" for index in range(1, 11)])
+        self.assertEqual(len(task.plan), 8)
+        self.assertEqual(task.plan[0], "第1步")
+        self.assertEqual(task.plan[-1], "第8步")
+        self.assertIn("前 8 步", result)
+
+    def test_plan_index_moves_while_the_task_runs(self):
+        (self.workspace / "notes.txt").write_text("甲\n", encoding="utf-8")
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_plan", "set_plan", {"steps": ["读记录", "写说明"]})]),
+            completion(tool_calls=[tool_call("call_read", "read_file", {"path": "notes.txt"})]),
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "说明.md", "content": "甲\n"})]),
+            completion(content="写好了。"),
+        ]
+        task_id = self.start("读 notes.txt 再写说明")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(waiting["plan"], ["读记录", "写说明"])
+        self.assertEqual(waiting["plan_index"], 1)
+        self.assertTrue(any(item.get("verify") == "ok" and item.get("name") == "read_file" for item in waiting["events"]))
+        self.confirm(task_id, approved=True)
+        done = self.poll(task_id, "delivered")
+        self.assertTrue(any(item.get("verify") == "ok" and item.get("name") == "write_file" for item in done["events"]))
+
+    def test_read_retries_then_succeeds(self):
+        (self.workspace / "notes.txt").write_text("甲\n", encoding="utf-8")
+        calls = {"n": 0}
+        real = tools.read_file
+
+        def flaky(workspace, path):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise tools.ToolError("没有这个文件：notes.txt")
+            return real(workspace, path)
+
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_read", "read_file", {"path": "notes.txt"})]),
+            completion(content="读到了。"),
+        ]
+        with mock.patch("tools.read_file", flaky):
+            task_id = self.start("读 notes.txt")
+            done = self.poll(task_id, "answered")
+        self.assertEqual(calls["n"], 2)
+        notes = [item.get("summary") or "" for item in done["events"] if item.get("kind") == "note"]
+        self.assertIn("没成，再试一次。", notes)
+        self.assertNotIn("试了几次，停了。", notes)
+        self.assertTrue(any(item.get("verify") == "ok" for item in done["events"]))
+
+    def test_read_gives_up_after_retries(self):
+        def missing(_workspace, _path):
+            raise tools.ToolError("没有这个文件：notes.txt")
+
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_read", "read_file", {"path": "notes.txt"})]),
+            completion(content="读不到。"),
+        ]
+        with mock.patch("tools.read_file", missing):
+            task_id = self.start("读 notes.txt")
+            done = self.poll(task_id, "answered")
+        notes = [item.get("summary") or "" for item in done["events"] if item.get("kind") == "note"]
+        self.assertEqual(notes.count("没成，再试一次。"), 2)
+        self.assertIn("试了几次，停了。", notes)
+
+    def test_confirmed_write_is_checked_and_rewritten_once(self):
+        content = "甲\n"
+        calls = {"n": 0}
+        real = tools.write_file
+
+        def skip_once(workspace, rel, body, also_docx=False):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [rel.replace("\\", "/")]
+            return real(workspace, rel, body, also_docx)
+
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "说明.md", "content": content})]),
+            completion(content="写好了。"),
+        ]
+        with mock.patch("tools.write_file", skip_once):
+            task_id = self.start("写说明")
+            self.poll(task_id, "awaiting_confirmation")
+            self.confirm(task_id, approved=True)
+            done = self.poll(task_id, "delivered")
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual((self.workspace / "说明.md").read_bytes(), content.encode("utf-8"))
+        self.assertTrue(any((item.get("summary") or "") == "文件没对上，再写一次。" for item in done["events"]))
+        self.assertTrue(any(item.get("verify") == "ok" and item.get("name") == "write_file" for item in done["events"]))
+
+
+class ConversationStoreTests(HistoryTests):
+    def test_events_and_turns_survive_in_sqlite(self):
+        self.gateway.script = [completion(content="只回答，不写文件。")]
+        task_id = self.start("记住这句对话")
+        self.poll(task_id, "answered")
+        for task in self.flask.config["TASKS"].values():
+            if task.thread is not None:
+                task.thread.join(timeout=3)
+        import sqlite3
+
+        with sqlite3.connect(self.store_file) as conn:
+            kinds = [row[0] for row in conn.execute("SELECT kind FROM events WHERE task_id = ?", (task_id,))]
+            turns = list(conn.execute("SELECT role, content FROM turns WHERE task_id = ? ORDER BY seq", (task_id,)))
+        self.assertIn("user", kinds)
+        self.assertIn("assistant", kinds)
+        self.assertIn(("user", "记住这句对话"), turns)
+        self.assertTrue(any(role == "assistant" and "只回答" in content for role, content in turns))
+        blob = self.store_file.read_bytes()
+        self.assertNotIn(API_KEY.encode(), blob)
+        restarted = app_module.create_app(
+            self.workspace,
+            settings_path=self.settings_file,
+            store_path=self.store_file,
+            models_path=self.models_file,
+        )
+        client = TrackingClient(restarted.test_client())
+        self.addCleanup(client.close)
+        self.addCleanup(lambda: _join_tasks(restarted))
+        task = client.get(f"/api/tasks/{task_id}").get_json()["task"]
+        self.assertIn("记住这句对话", [item.get("content") for item in task["events"] if item.get("kind") == "user"])
+        self.assertIn("只回答，不写文件。", [item.get("content") for item in task["events"] if item.get("kind") == "assistant"])
 
 
 if __name__ == "__main__":

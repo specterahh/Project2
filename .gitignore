@@ -11,9 +11,15 @@ __pycache__/
 workspace/**/*.md
 workspace/**/*.docx
 
-# 页面上保存的工作区路径，以及 Windows 上打出来的 exe。
+# 页面上保存的工作区、模型，以及任务记录。不要把密钥写进这些文件。
 workspace_setting.json
 workspace_setting.json.tmp
+models.json
+models.json.tmp
+office_tasks.sqlite
+office_tasks.sqlite-journal
+office_tasks.sqlite-wal
+office_tasks.sqlite-shm
 dist/
 build/
 *.exe

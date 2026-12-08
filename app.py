@@ -13,12 +13,12 @@ from pathlib import Path
 from flask import Flask, abort, jsonify, render_template, request, send_file
 
 import launcher
+import models_config
+import task_store
 import tools
 import workspace_config
 from agent_loop import (
     DEFAULT_BASE_URL,
-    DEFAULT_MODEL,
-    MODELS,
     ConfigError,
     Task,
     normalize_base_url,
@@ -42,7 +42,12 @@ def load_dotenv(path: Path) -> None:
             os.environ[key] = value
 
 
-def create_app(workspace: str | Path | None = None, settings_path: str | Path | None = None) -> Flask:
+def create_app(
+    workspace: str | Path | None = None,
+    settings_path: str | Path | None = None,
+    store_path: str | Path | None = None,
+    models_path: str | Path | None = None,
+) -> Flask:
     install = workspace_config.install_dir()
     bundled = workspace_config.bundle_dir()
     load_dotenv(install / ".env")
@@ -84,15 +89,36 @@ def create_app(workspace: str | Path | None = None, settings_path: str | Path | 
         if location == default:
             workspace_config.seed_example(location, bundled)
 
+    book = None
+    if not warning:
+        book, book_warning = workspace_config.load_book(persist, location, default, install)
+        if book_warning:
+            warning = book_warning
+    if book is None:
+        book = workspace_config.WorkspaceBook.single(
+            location,
+            "默认" if location == default else (location.name or "工作区"),
+        )
+    if book.active_path() != location:
+        book.activate_folder(location, "默认" if location == default else None)
     state = workspace_config.WorkspaceState(location)
+    app.config["WORKSPACE_BOOK"] = book
     app.config["WORKSPACE_STATE"] = state
-    app.config["WORKSPACE"] = location
+    app.config["WORKSPACE"] = state.get()
     app.config["WORKSPACE_DEFAULT"] = default
     app.config["WORKSPACE_WARNING"] = warning
     app.config["WORKSPACE_SETTINGS"] = persist
     app.config["INSTALL_DIR"] = install
-    app.config["TASKS"] = {}
     app.config["TASK_LOCK"] = threading.Lock()
+    history = _open_history(install, workspace, settings_path, store_path)
+    app.config["TASK_STORE"] = history
+    app.config["TASKS"] = _load_tasks(history, state)
+    app.config["HISTORY_ERROR"] = history.error
+    preferred = os.environ.get("NEWAPI_MODEL", "").strip()
+    app.config["MODELS"] = models_config.ModelBook(
+        _models_path(install, workspace, settings_path, models_path),
+        preferred,
+    )
 
     @app.get("/")
     def index():
@@ -104,18 +130,56 @@ def create_app(workspace: str | Path | None = None, settings_path: str | Path | 
 
     @app.get("/api/config")
     def config():
-        model = os.environ.get("NEWAPI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
-        if model not in MODELS:
-            model = DEFAULT_MODEL
         base = os.environ.get("NEWAPI_BASE_URL", DEFAULT_BASE_URL).strip() or DEFAULT_BASE_URL
         return jsonify(
             ok=True,
             base_url=base,
-            model=model,
-            models=list(MODELS),
             has_env_key=bool(os.environ.get("NEWAPI_API_KEY", "").strip()),
+            history_error=app.config.get("HISTORY_ERROR") or "",
+            **app.config["MODELS"].public(),
             **_workspace_public(app),
         )
+
+    @app.get("/api/models")
+    def get_models():
+        return jsonify(ok=True, note=_model_note(app), **app.config["MODELS"].public())
+
+    @app.post("/api/models")
+    def add_model():
+        data = request.get_json(silent=True) or {}
+        try:
+            app.config["MODELS"].add(str(data.get("name") or ""), data.get("temperature"))
+        except models_config.ModelError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        return jsonify(ok=True, note="已添加。", **app.config["MODELS"].public())
+
+    @app.post("/api/models/active")
+    def activate_model():
+        data = request.get_json(silent=True) or {}
+        try:
+            app.config["MODELS"].set_active(str(data.get("name") or ""))
+        except models_config.ModelError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        note = _model_note(app) or "已改用。"
+        return jsonify(ok=True, note=note, **app.config["MODELS"].public())
+
+    @app.post("/api/models/remove")
+    def remove_model():
+        data = request.get_json(silent=True) or {}
+        try:
+            app.config["MODELS"].remove(str(data.get("name") or ""))
+        except models_config.ModelError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        return jsonify(ok=True, **app.config["MODELS"].public())
+
+    @app.post("/api/models/temperature")
+    def set_model_temperature():
+        data = request.get_json(silent=True) or {}
+        try:
+            app.config["MODELS"].set_temperature(str(data.get("name") or ""), data.get("temperature"))
+        except models_config.ModelError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        return jsonify(ok=True, **app.config["MODELS"].public())
 
     @app.get("/api/workspace")
     def get_workspace():
@@ -134,10 +198,9 @@ def create_app(workspace: str | Path | None = None, settings_path: str | Path | 
             except workspace_config.WorkspaceError as exc:
                 return jsonify(ok=False, error=str(exc)), 400
         if _workspace_busy(app):
-            return jsonify(
-                ok=False,
-                error="有任务正在处理或等待确认写入，工作区没有改。请等它结束，或先取消。",
-            ), 409
+            return _workspace_busy_response()
+        book = app.config["WORKSPACE_BOOK"]
+        snap = book.snapshot()
         if reset:
             try:
                 default.mkdir(parents=True, exist_ok=True)
@@ -145,17 +208,57 @@ def create_app(workspace: str | Path | None = None, settings_path: str | Path | 
                 workspace_config.seed_example(default, workspace_config.bundle_dir())
             except (workspace_config.WorkspaceError, OSError) as exc:
                 return jsonify(ok=False, error=str(exc)), 400
+            book.reset_default(default)
             target = default
         else:
             try:
                 target = workspace_config.prepare_workspace(target, install)
             except workspace_config.WorkspaceError as exc:
                 return jsonify(ok=False, error=str(exc)), 400
+            book.activate_folder(target, "默认" if target == default else None)
             if settings is not None:
                 try:
-                    workspace_config.write_setting(settings, target)
+                    workspace_config.write_book(settings, book)
                 except OSError as exc:
+                    book.restore(*snap)
                     return jsonify(ok=False, error=f"路径检查过了，但没有保存成功：{exc}"), 500
+        app.config["WORKSPACE_STATE"].set(target)
+        app.config["WORKSPACE"] = target
+        app.config["WORKSPACE_WARNING"] = ""
+        return jsonify(ok=True, **_workspace_public(app))
+
+    @app.post("/api/workspaces")
+    def change_workspaces():
+        data = request.get_json(silent=True) or {}
+        action = str(data.get("action") or "").strip()
+        if _workspace_busy(app):
+            return _workspace_busy_response()
+        install = app.config["INSTALL_DIR"]
+        book = app.config["WORKSPACE_BOOK"]
+        snap = book.snapshot()
+        try:
+            if action == "add":
+                folder = workspace_config.prepare_workspace(
+                    workspace_config.parse_workspace_path(str(data.get("path") or ""), install),
+                    install,
+                )
+                book.add(folder, str(data.get("name") or ""))
+                target = folder
+            elif action == "switch":
+                target = workspace_config.prepare_workspace(book.switch(str(data.get("id") or "")), install)
+            elif action == "remove":
+                book.remove(str(data.get("id") or ""))
+                target = workspace_config.prepare_workspace(book.active_path(), install)
+            elif action == "rename":
+                book.rename(str(data.get("id") or ""), str(data.get("name") or ""))
+                target = book.active_path()
+            else:
+                return jsonify(ok=False, error="没有这个操作。"), 400
+        except workspace_config.WorkspaceError as exc:
+            book.restore(*snap)
+            return jsonify(ok=False, error=str(exc)), 400
+        if not _persist_book(app, book, snap):
+            return jsonify(ok=False, error="工作区列表没有保存成功。路径没有改。"), 500
         app.config["WORKSPACE_STATE"].set(target)
         app.config["WORKSPACE"] = target
         app.config["WORKSPACE_WARNING"] = ""
@@ -176,7 +279,11 @@ def create_app(workspace: str | Path | None = None, settings_path: str | Path | 
     def list_tasks():
         with app.config["TASK_LOCK"]:
             tasks = list(app.config["TASKS"].values())
-        return jsonify(ok=True, tasks=[task.summary() for task in reversed(tasks)])
+        return jsonify(
+            ok=True,
+            tasks=[task.summary() for task in reversed(tasks)],
+            history_error=app.config.get("HISTORY_ERROR") or "",
+        )
 
     @app.post("/api/tasks")
     def create_task():
@@ -187,11 +294,12 @@ def create_app(workspace: str | Path | None = None, settings_path: str | Path | 
         if len(text) > 4000:
             return jsonify(ok=False, error="任务请控制在 4000 字以内。", code="config"), 400
         try:
-            model = resolve_model(str(data.get("model") or ""))
+            model = _resolve_requested_model(app, str(data.get("model") or ""))
             base_url = normalize_base_url(str(data.get("base_url") or ""))
             api_key = resolve_key(str(data.get("api_key") or ""), os.environ.get("NEWAPI_API_KEY", ""))
         except ConfigError as exc:
             return jsonify(ok=False, error=str(exc), code="config"), 400
+        book = app.config["WORKSPACE_BOOK"]
         task = Task(
             text=text,
             model=model,
@@ -200,6 +308,9 @@ def create_app(workspace: str | Path | None = None, settings_path: str | Path | 
             workspace=app.config["WORKSPACE_STATE"],
             allowlist=os.environ.get("FETCH_ALLOWLIST", ""),
             model_timeout=app.config["MODEL_TIMEOUT"],
+            temperature=app.config["MODELS"].temperature_of(model),
+            workspace_name=book.active_name(),
+            on_change=app.config["TASK_STORE"].save_task,
         )
         task.inflight = True
         with app.config["TASK_LOCK"]:
@@ -242,13 +353,18 @@ def create_app(workspace: str | Path | None = None, settings_path: str | Path | 
         if len(text) > 2000:
             return jsonify(ok=False, error="追问请控制在 2000 字以内。", code="config"), 400
         try:
-            next_model = resolve_model(str(data.get("model"))) if str(data.get("model") or "").strip() else None
-            next_base = normalize_base_url(str(data.get("base_url"))) if str(data.get("base_url") or "").strip() else None
-            next_key = (
-                resolve_key(str(data.get("api_key")), os.environ.get("NEWAPI_API_KEY", ""))
-                if str(data.get("api_key") or "").strip()
+            next_model = (
+                _resolve_requested_model(app, str(data.get("model") or ""))
+                if str(data.get("model") or "").strip()
                 else None
             )
+            next_base = normalize_base_url(str(data.get("base_url"))) if str(data.get("base_url") or "").strip() else None
+            if str(data.get("api_key") or "").strip():
+                next_key = resolve_key(str(data.get("api_key")), os.environ.get("NEWAPI_API_KEY", ""))
+            elif task.api_key:
+                next_key = None
+            else:
+                next_key = resolve_key("", os.environ.get("NEWAPI_API_KEY", ""))
         except ConfigError as exc:
             return jsonify(ok=False, error=str(exc), code="config"), 400
         with task.lock:
@@ -272,10 +388,17 @@ def create_app(workspace: str | Path | None = None, settings_path: str | Path | 
             task.confirm_event.clear()
             if next_model:
                 task.model = next_model
+                task.temperature = app.config["MODELS"].temperature_of(next_model)
             if next_base:
                 task.base_url = next_base
             if next_key:
                 task.api_key = next_key
+            task.model_timeout = app.config["MODEL_TIMEOUT"]
+            task.workspace_name = app.config["WORKSPACE_BOOK"].active_name()
+            try:
+                task.workspace_path = str(task.workspace)
+            except Exception:
+                pass
         task.add_user(text)
         _start(app, task)
         return jsonify(ok=True, task=task.to_public())
@@ -333,12 +456,91 @@ def create_app(workspace: str | Path | None = None, settings_path: str | Path | 
 def _workspace_public(app: Flask) -> dict:
     current = app.config["WORKSPACE_STATE"].get()
     default = app.config["WORKSPACE_DEFAULT"]
+    book = app.config["WORKSPACE_BOOK"]
     return {
         "workspace": str(current),
         "workspace_default": str(default),
         "workspace_is_default": current == default,
         "workspace_warning": app.config.get("WORKSPACE_WARNING") or "",
+        "workspaces": book.public(),
+        "active_workspace_id": book.active_id,
+        "active_workspace_name": book.active_name(),
     }
+
+
+def _workspace_busy_response():
+    return jsonify(
+        ok=False,
+        error="有任务正在处理或等待确认写入，工作区没有改。请等它结束，或先取消。",
+    ), 409
+
+
+def _persist_book(app: Flask, book, snap) -> bool:
+    settings = app.config["WORKSPACE_SETTINGS"]
+    if settings is None:
+        return True
+    try:
+        workspace_config.write_book(settings, book)
+    except OSError:
+        book.restore(*snap)
+        return False
+    return True
+
+
+def _resolve_requested_model(app: Flask, requested: str) -> str:
+    book = app.config["MODELS"]
+    chosen = requested.strip() or book.active
+    return resolve_model(chosen, tuple(book.names()))
+
+
+def _model_note(app: Flask) -> str:
+    if _workspace_busy(app):
+        return "这一轮仍用原来的模型。"
+    return ""
+
+
+def _models_path(install: Path, workspace, settings_path, models_path) -> Path | None:
+    if models_path is not None:
+        return Path(models_path)
+    if settings_path is not None:
+        return Path(settings_path).with_name("models.json")
+    if workspace is not None:
+        return None
+    return install / "models.json"
+
+
+def _open_history(install: Path, workspace, settings_path, store_path) -> task_store.TaskStore:
+    if store_path is not None:
+        path = Path(store_path)
+    elif settings_path is not None:
+        path = Path(settings_path).with_name(task_store.STORE_NAME)
+    elif workspace is not None:
+        path = None
+    else:
+        path = install / task_store.STORE_NAME
+    return task_store.TaskStore(path)
+
+
+def _load_tasks(store: task_store.TaskStore, workspace) -> dict:
+    loaded: dict[str, Task] = {}
+    if store.error:
+        return loaded
+    try:
+        records = store.load_records()
+    except task_store.StoreError as exc:
+        store.error = str(exc)
+        return loaded
+    for record in records:
+        task = Task.from_record(record, workspace, on_change=store.save_task)
+        if task.status in {"running", "awaiting_confirmation"}:
+            task.status = "interrupted"
+            task.pending = None
+            task.inflight = False
+            task.writing = False
+            task.cancel_requested = False
+            task.add_event("note", summary="上次关闭时这一步没做完。未确认的内容没有写入。可以在下面接着问。")
+        loaded[task.id] = task
+    return loaded
 
 
 def _workspace_busy(app: Flask) -> bool:

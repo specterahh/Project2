@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#142a44">
 <title>办公助手</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23142a44'/%3E%3Cpath d='M8 22V10h4.2l3.8 7.2L19.8 10H24v12h-2.6v-7.4L18.2 22h-4.4l-3.2-7.4V22z' fill='%23f4efe6'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
@@ -10,35 +11,68 @@
 <body>
 <header class="top">
   <p class="brand">办公助手</p>
-  <p class="workspace-path" id="workspace-header">工作区</p>
+  <div class="top-meta">
+    <p class="pill" id="header-workspace"><span>工作区</span> <strong id="header-workspace-name">…</strong></p>
+    <p class="pill" id="header-model"><span>模型</span> <strong id="header-model-name">deepseek-flash</strong></p>
+  </div>
 </header>
 
 <div class="shell">
   <aside class="card side">
-    <h2>任务</h2>
-    <p class="lead">写下一件要办的事。助手先列步骤，再读工作区或你给出的链接，最后交出 Markdown。写文件之前会先问你。</p>
-    <label for="task">要做的事</label>
-    <textarea id="task" rows="6" placeholder="例如：读示例会议记录，整理成给客户的一页说明，保存为会议纪要.md"></textarea>
-    <label for="model">模型</label>
-    <select id="model">
-      <option value="deepseek-flash">deepseek-flash</option>
-      <option value="glm-4">glm-4</option>
-    </select>
-    <div class="row">
-      <button type="button" class="primary" id="start">开始处理</button>
-      <button type="button" class="ghost" id="example">填入示例</button>
-    </div>
-    <p class="hint">要引用网页，把 https 链接写进任务。没有搜索，也不会顺着页面继续抓。</p>
-
-    <section class="workspace-box">
-      <h2>工作区</h2>
-      <label for="workspace-path">文件夹路径</label>
-      <input id="workspace-path" spellcheck="false" autocomplete="off" placeholder="例如 D:\实习\材料">
-      <p class="hint" id="workspace-note"></p>
+    <section>
+      <h2>新任务</h2>
+      <label for="task">要做的事</label>
+      <textarea id="task" rows="5"></textarea>
       <div class="row">
-        <button type="button" class="primary" id="workspace-save">保存路径</button>
+        <button type="button" class="primary" id="start">开始处理</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>任务记录</h2>
+      </div>
+      <p class="hint" id="history-note" hidden></p>
+      <div id="task-list"><p class="muted">还没有任务。</p></div>
+    </section>
+
+    <section class="panel workspace-box">
+      <div class="panel-head">
+        <h2>工作区</h2>
+        <span class="chip is-live" id="workspace-active-pill">使用中</span>
+      </div>
+      <div id="workspace-list" class="stack"></div>
+      <label for="workspace-name">名称</label>
+      <input id="workspace-name" maxlength="32" autocomplete="off">
+      <label for="workspace-path">文件夹路径</label>
+      <input id="workspace-path" spellcheck="false" autocomplete="off">
+      <p class="hint" id="workspace-note" hidden></p>
+      <div class="row">
+        <button type="button" class="primary" id="workspace-add">添加工作区</button>
+        <button type="button" class="ghost" id="workspace-save">保存路径</button>
         <button type="button" class="ghost" id="workspace-browse">选择文件夹</button>
         <button type="button" class="ghost" id="workspace-reset">恢复默认</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>模型</h2>
+        <span class="chip is-live" id="model-active-pill">deepseek-flash</span>
+      </div>
+      <label for="model">当前模型</label>
+      <select id="model">
+        <option value="deepseek-flash">deepseek-flash</option>
+        <option value="glm-4">glm-4</option>
+      </select>
+      <div id="model-list" class="stack"></div>
+      <p class="hint" id="model-note" hidden></p>
+      <label for="model-temperature">当前模型的温度</label>
+      <input id="model-temperature" type="number" min="0" max="2" step="0.1" value="0.2">
+      <label for="model-new">添加模型</label>
+      <div class="keyline">
+        <input id="model-new" spellcheck="false" autocomplete="off">
+        <button type="button" class="ghost tiny" id="model-add">添加</button>
       </div>
     </section>
 
@@ -48,32 +82,30 @@
       <input id="base-url" value="http://127.0.0.1:3000/v1" spellcheck="false" autocomplete="off">
       <label for="api-key">sk- 密钥</label>
       <div class="keyline">
-        <input id="api-key" type="password" placeholder="从管理页复制，不写入仓库" spellcheck="false" autocomplete="off">
+        <input id="api-key" type="password" spellcheck="false" autocomplete="off">
         <button type="button" class="ghost tiny" id="toggle-key">显示</button>
       </div>
-      <p class="hint" id="key-hint">留空则使用本机环境变量 NEWAPI_API_KEY。页面上的密钥只留在这次浏览器会话里。</p>
     </details>
-
-    <h2 class="later">这次运行里的任务</h2>
-    <div id="task-list"><p class="muted">还没有任务。</p></div>
   </aside>
 
   <main class="card stage">
     <div id="banner" class="banner" hidden></div>
     <div id="empty" class="empty">
-      <p class="empty-title">从左边交一件工作</p>
+      <p class="empty-title">还没有打开的任务</p>
       <ol class="phases static">
         <li>规划</li>
         <li>执行</li>
         <li>交付</li>
       </ol>
-      <p class="muted">进度会留在这一栏。交付物在右边，可以下载。</p>
     </div>
     <div id="work" hidden>
       <div class="stage-head">
-        <h2 id="task-title">任务</h2>
+        <div>
+          <h2 id="task-title">任务</h2>
+          <p id="task-meta" class="task-meta"></p>
+        </div>
         <div class="stage-actions">
-          <p id="task-status" class="status"></p>
+          <p id="task-status" class="status" aria-live="polite"></p>
           <button type="button" class="ghost tiny" id="cancel" hidden>取消任务</button>
         </div>
       </div>
@@ -91,9 +123,13 @@
         <ol id="timeline" class="timeline" aria-live="polite"></ol>
       </section>
       <section id="confirm" class="confirm" hidden>
-        <h3 id="confirm-title">写入前请核对</h3>
+        <div class="confirm-head">
+          <h3 id="confirm-title">写入前确认</h3>
+          <span id="confirm-kind" class="type" hidden></span>
+        </div>
         <div id="confirm-files"></div>
         <p id="confirm-meta" class="hint"></p>
+        <div id="confirm-view" class="confirm-view"></div>
         <pre id="confirm-preview"></pre>
         <label class="check" id="docx-toggle"><input type="checkbox" id="also-docx"> 同时导出 Word（.docx）</label>
         <div class="row">
@@ -104,7 +140,7 @@
       </section>
       <section class="follow">
         <label for="followup">继续问这件事</label>
-        <textarea id="followup" rows="3" placeholder="例如：把约定单独写成一节"></textarea>
+        <textarea id="followup" rows="3"></textarea>
         <p id="followup-note" class="followup-note" hidden></p>
         <div class="row">
           <button type="button" class="primary" id="send-followup" disabled>继续</button>
@@ -115,9 +151,9 @@
 
   <aside class="card out">
     <h2>交付物</h2>
-    <div id="downloads"><p class="muted">确认写入之后，文件会出现在这里。</p></div>
+    <div id="downloads"><p class="muted">还没有文件。</p></div>
     <h3>预览</h3>
-    <article id="preview" class="preview"><p class="muted">还没有 Markdown。</p></article>
+    <article id="preview" class="preview"><p class="muted">还没有可以预览的文件。</p></article>
   </aside>
 </div>
 <script src="{{ url_for('static', filename='app.js') }}"></script>
