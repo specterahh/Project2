@@ -1802,5 +1802,150 @@ class ModelConfigTests(AgentCase):
         self.assertEqual(self.gateway.requests[0]["model"], "deepseek-flash")
 
 
+class AutonomyTests(AgentCase):
+    def test_registry_lists_builtin_tools(self):
+        import agent_loop
+
+        self.assertEqual(
+            agent_loop.registry.names(),
+            {"set_plan", "list_files", "read_file", "fetch_url", "write_file"},
+        )
+        specs = agent_loop.registry.openai_tools()
+        self.assertEqual([item["function"]["name"] for item in specs], [
+            "set_plan", "list_files", "read_file", "fetch_url", "write_file",
+        ])
+
+    def test_long_plan_keeps_eight_steps(self):
+        import agent_loop
+
+        task = agent_loop.Task(
+            "把这件事拆开",
+            "deepseek-flash",
+            self.gateway.base_url,
+            API_KEY,
+            self.workspace,
+            "",
+        )
+        result = agent_loop._set_plan(task, [f"第{index}步" for index in range(1, 11)])
+        self.assertEqual(len(task.plan), 8)
+        self.assertEqual(task.plan[0], "第1步")
+        self.assertEqual(task.plan[-1], "第8步")
+        self.assertIn("前 8 步", result)
+
+    def test_plan_index_moves_while_the_task_runs(self):
+        (self.workspace / "notes.txt").write_text("甲\n", encoding="utf-8")
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_plan", "set_plan", {"steps": ["读记录", "写说明"]})]),
+            completion(tool_calls=[tool_call("call_read", "read_file", {"path": "notes.txt"})]),
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "说明.md", "content": "甲\n"})]),
+            completion(content="写好了。"),
+        ]
+        task_id = self.start("读 notes.txt 再写说明")
+        waiting = self.poll(task_id, "awaiting_confirmation")
+        self.assertEqual(waiting["plan"], ["读记录", "写说明"])
+        self.assertEqual(waiting["plan_index"], 1)
+        self.assertTrue(any(item.get("verify") == "ok" and item.get("name") == "read_file" for item in waiting["events"]))
+        self.confirm(task_id, approved=True)
+        done = self.poll(task_id, "delivered")
+        self.assertTrue(any(item.get("verify") == "ok" and item.get("name") == "write_file" for item in done["events"]))
+
+    def test_read_retries_then_succeeds(self):
+        (self.workspace / "notes.txt").write_text("甲\n", encoding="utf-8")
+        calls = {"n": 0}
+        real = tools.read_file
+
+        def flaky(workspace, path):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise tools.ToolError("没有这个文件：notes.txt")
+            return real(workspace, path)
+
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_read", "read_file", {"path": "notes.txt"})]),
+            completion(content="读到了。"),
+        ]
+        with mock.patch("tools.read_file", flaky):
+            task_id = self.start("读 notes.txt")
+            done = self.poll(task_id, "answered")
+        self.assertEqual(calls["n"], 2)
+        notes = [item.get("summary") or "" for item in done["events"] if item.get("kind") == "note"]
+        self.assertIn("没成，再试一次。", notes)
+        self.assertNotIn("试了几次，停了。", notes)
+        self.assertTrue(any(item.get("verify") == "ok" for item in done["events"]))
+
+    def test_read_gives_up_after_retries(self):
+        def missing(_workspace, _path):
+            raise tools.ToolError("没有这个文件：notes.txt")
+
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_read", "read_file", {"path": "notes.txt"})]),
+            completion(content="读不到。"),
+        ]
+        with mock.patch("tools.read_file", missing):
+            task_id = self.start("读 notes.txt")
+            done = self.poll(task_id, "answered")
+        notes = [item.get("summary") or "" for item in done["events"] if item.get("kind") == "note"]
+        self.assertEqual(notes.count("没成，再试一次。"), 2)
+        self.assertIn("试了几次，停了。", notes)
+
+    def test_confirmed_write_is_checked_and_rewritten_once(self):
+        content = "甲\n"
+        calls = {"n": 0}
+        real = tools.write_file
+
+        def skip_once(workspace, rel, body, also_docx=False):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [rel.replace("\\", "/")]
+            return real(workspace, rel, body, also_docx)
+
+        self.gateway.script = [
+            completion(tool_calls=[tool_call("call_write", "write_file", {"path": "说明.md", "content": content})]),
+            completion(content="写好了。"),
+        ]
+        with mock.patch("tools.write_file", skip_once):
+            task_id = self.start("写说明")
+            self.poll(task_id, "awaiting_confirmation")
+            self.confirm(task_id, approved=True)
+            done = self.poll(task_id, "delivered")
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual((self.workspace / "说明.md").read_bytes(), content.encode("utf-8"))
+        self.assertTrue(any((item.get("summary") or "") == "文件没对上，再写一次。" for item in done["events"]))
+        self.assertTrue(any(item.get("verify") == "ok" and item.get("name") == "write_file" for item in done["events"]))
+
+
+class ConversationStoreTests(HistoryTests):
+    def test_events_and_turns_survive_in_sqlite(self):
+        self.gateway.script = [completion(content="只回答，不写文件。")]
+        task_id = self.start("记住这句对话")
+        self.poll(task_id, "answered")
+        for task in self.flask.config["TASKS"].values():
+            if task.thread is not None:
+                task.thread.join(timeout=3)
+        import sqlite3
+
+        with sqlite3.connect(self.store_file) as conn:
+            kinds = [row[0] for row in conn.execute("SELECT kind FROM events WHERE task_id = ?", (task_id,))]
+            turns = list(conn.execute("SELECT role, content FROM turns WHERE task_id = ? ORDER BY seq", (task_id,)))
+        self.assertIn("user", kinds)
+        self.assertIn("assistant", kinds)
+        self.assertIn(("user", "记住这句对话"), turns)
+        self.assertTrue(any(role == "assistant" and "只回答" in content for role, content in turns))
+        blob = self.store_file.read_bytes()
+        self.assertNotIn(API_KEY.encode(), blob)
+        restarted = app_module.create_app(
+            self.workspace,
+            settings_path=self.settings_file,
+            store_path=self.store_file,
+            models_path=self.models_file,
+        )
+        client = TrackingClient(restarted.test_client())
+        self.addCleanup(client.close)
+        self.addCleanup(lambda: _join_tasks(restarted))
+        task = client.get(f"/api/tasks/{task_id}").get_json()["task"]
+        self.assertIn("记住这句对话", [item.get("content") for item in task["events"] if item.get("kind") == "user"])
+        self.assertIn("只回答，不写文件。", [item.get("content") for item in task["events"] if item.get("kind") == "assistant"])
+
+
 if __name__ == "__main__":
     unittest.main()

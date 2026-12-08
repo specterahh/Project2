@@ -541,7 +541,7 @@ function render(task) {
   status.textContent = label;
   status.className = "status" + statusClass(task);
   paintPhases(task);
-  paintPlan(task.plan || []);
+  paintPlan(task.plan || [], task);
   paintTimeline(task.events || []);
   paintConfirm(task);
   paintFiles(task);
@@ -606,7 +606,7 @@ function paintPhases(task) {
   });
 }
 
-function paintPlan(steps) {
+function paintPlan(steps, task) {
   const list = $("plan");
   list.replaceChildren();
   if (!steps.length) {
@@ -616,9 +616,21 @@ function paintPlan(steps) {
     list.appendChild(item);
     return;
   }
-  steps.forEach((step) => {
+  const index = Math.max(0, Number(task && task.plan_index) || 0);
+  const live = task && (task.status === "running" || task.status === "awaiting_confirmation");
+  const settled = task && (
+    task.status === "delivered"
+    || task.status === "answered"
+    || task.status === "no_file"
+    || task.status === "cancelled"
+    || task.status === "interrupted"
+  );
+  steps.forEach((step, stepIndex) => {
     const item = document.createElement("li");
     item.textContent = step;
+    const current = !!(live && stepIndex === index);
+    item.classList.toggle("is-current", current);
+    item.classList.toggle("is-done", !current && (settled || stepIndex < index));
     list.appendChild(item);
   });
 }
@@ -655,9 +667,13 @@ function eventTitle(event) {
 }
 
 function eventBody(event) {
-  if (event.kind === "tool" || event.kind === "note") return event.summary || "";
-  if (event.kind === "error") return [event.message, event.hint].filter(Boolean).join(" ");
-  return event.content || "";
+  let text = "";
+  if (event.kind === "tool" || event.kind === "note") text = event.summary || "";
+  else if (event.kind === "error") text = [event.message, event.hint].filter(Boolean).join(" ");
+  else text = event.content || "";
+  if (event.verify === "ok") text = text ? text + " · 已核对" : "已核对";
+  if (event.verify === "fail") text = text ? text + " · 没对上" : "没对上";
+  return text;
 }
 
 function paintConfirm(task) {

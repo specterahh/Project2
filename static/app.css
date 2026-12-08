@@ -197,6 +197,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .timeline li { border-bottom: 1px solid var(--line); }
 .plan { padding-left: 18px; list-style: decimal; }
 .plan li { border-bottom: none; padding: 2px 0; }
+.plan li.is-current { color: var(--accent); font-weight: 650; }
+.plan li.is-done { color: var(--ok); }
 .plan li.muted { list-style: none; margin-left: -18px; }
 .timeline .kind { display: block; color: var(--muted); font-size: 12px; }
 .timeline p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }

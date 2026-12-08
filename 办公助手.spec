@@ -20,6 +20,7 @@ hiddenimports = [
     "workspace_config",
     "office_files",
     "task_store",
+    "tool_registry",
     "models_config",
     "docx",
     "docx.oxml",
