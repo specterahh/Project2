@@ -10,6 +10,7 @@ import json
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 STORE_NAME = "office_tasks.sqlite"
@@ -73,7 +74,7 @@ class TaskStore:
                 bad += 1
         if self.path is not None and records:
             try:
-                with self._connect() as conn:
+                with self._session() as conn:
                     self._ensure(conn)
                     for record in records:
                         _overlay_parts(conn, record)
@@ -88,7 +89,7 @@ class TaskStore:
 
     def _probe(self) -> None:
         try:
-            with self._connect() as conn:
+            with self._session() as conn:
                 self._ensure(conn)
         except sqlite3.DatabaseError:
             self.error = _corrupt_message(self.path)
@@ -100,7 +101,7 @@ class TaskStore:
             if self.path is None:
                 return
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self._connect() as conn:
+            with self._session() as conn:
                 self._ensure(conn)
                 conn.execute(
                     "INSERT INTO tasks (id, created_at, payload) VALUES (?, ?, ?) "
@@ -122,7 +123,7 @@ class TaskStore:
         if self.path is None or not self.path.exists():
             return []
         try:
-            with self._connect() as conn:
+            with self._session() as conn:
                 rows = conn.execute("SELECT payload FROM tasks ORDER BY created_at ASC, rowid ASC").fetchall()
         except sqlite3.DatabaseError:
             self.error = _corrupt_message(self.path)
@@ -140,6 +141,19 @@ class TaskStore:
         if self.path is None:
             raise StoreError("任务记录没有放到文件里。")
         return sqlite3.connect(self.path, timeout=10)
+
+    @contextmanager
+    def _session(self):
+        """提交并关掉连接。sqlite 的 with 只提交，不关闭，Windows 上会占着临时文件。"""
+        conn = self._connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def _corrupt_message(path: Path | None) -> str:

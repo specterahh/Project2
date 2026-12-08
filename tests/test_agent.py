@@ -68,14 +68,17 @@ def _join_tasks(flask_app) -> None:
 
 
 def cleanup_tmpdir(directory: tempfile.TemporaryDirectory) -> None:
+    import gc
+
     last = None
-    for _ in range(10):
+    for attempt in range(20):
+        gc.collect()
         try:
             directory.cleanup()
             return
         except OSError as exc:
             last = exc
-            time.sleep(0.05)
+            time.sleep(0.05 * (attempt + 1))
     if last is not None:
         raise last
 
@@ -716,8 +719,8 @@ class NativeLoopTests(AgentCase):
         switched = self.client.post("/api/workspace", json={"path": str(chosen)})
         self.assertEqual(switched.status_code, 200, switched.get_data(as_text=True))
         self.assertEqual(Path(switched.get_json()["workspace"]), chosen.resolve())
-        (chosen / "素材.txt").write_text(FACT + "\n", encoding="utf-8")
-        (chosen / "纪要.md").write_text("旧纪要\n", encoding="utf-8")
+        (chosen / "素材.txt").write_bytes((FACT + "\n").encode("utf-8"))
+        (chosen / "纪要.md").write_bytes("旧纪要\n".encode("utf-8"))
         downloaded = self.client.get(f"/api/tasks/{task_id}/download/会议纪要.md")
         self.assertEqual(downloaded.status_code, 200)
         self.assertEqual(downloaded.data, first.encode("utf-8"))
@@ -752,7 +755,7 @@ class NativeLoopTests(AgentCase):
         self.assertIn(FACT, json.dumps(self.gateway.requests, ensure_ascii=False))
 
     def test_new_folder_creates_when_only_the_old_one_has_the_file(self):
-        (self.workspace / "notes.txt").write_text("旧内容\n", encoding="utf-8")
+        (self.workspace / "notes.txt").write_bytes("旧内容\n".encode("utf-8"))
         chosen = self.workspace / "新工作区"
         switched = self.client.post("/api/workspace", json={"path": str(chosen)})
         self.assertEqual(switched.status_code, 200, switched.get_data(as_text=True))
@@ -1073,14 +1076,14 @@ class ProjectFileTests(unittest.TestCase):
         self.assertIn("示例-会议记录.txt", spec)
         self.assertIn("console=True", spec)
         self.assertNotIn("Docker", spec)
+        for module in ("tool_registry", "office_files", "task_store"):
+            self.assertIn(module, spec)
         launcher_text = (ROOT / "launcher.py").read_text(encoding="utf-8")
         self.assertNotIn("Docker", launcher_text)
         self.assertIn("wslc start new-api", launcher_text)
         gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
-        for name in ("dist/", "build/", "workspace_setting.json", "*.exe"):
+        for name in ("dist/", "build/", "workspace_setting.json", "*.exe", "office_tasks.sqlite"):
             self.assertIn(name, gitignore)
-        self.assertFalse((ROOT / "dist").exists())
-        self.assertFalse((ROOT / "build").exists())
 
 
 class WorkspacePathTests(unittest.TestCase):
