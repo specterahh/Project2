@@ -67,7 +67,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="办公助手",
+    name="运行客户端",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
