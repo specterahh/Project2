@@ -133,8 +133,53 @@ def create_app(
     app.config["PLATFORM"] = hub
 
     def _due_job(item):
-        # 定时触发只记审计，真正跑模型需要密钥；页面上可点「立即执行」看效果
-        return {"status": "已登记触发", "task_created": False, "prompt": item.get("prompt") or ""}
+        # 本机 .env 里有密钥时，到点或点「立即执行」就按这条定时任务真正开跑。
+        # 密钥只从环境变量读，不写进定时任务记录，也不进仓库。
+        prompt = str(item.get("prompt") or "").strip()
+        if not prompt:
+            return {"status": "没有要做的事", "task_created": False, "prompt": ""}
+        try:
+            api_key = resolve_key("", os.environ.get("NEWAPI_API_KEY", ""))
+        except ConfigError:
+            return {
+                "status": "已登记触发，本机还没有可用密钥",
+                "task_created": False,
+                "prompt": prompt,
+            }
+        if _workspace_busy(app):
+            return {"status": "工作区正忙，这次没有开始", "task_created": False, "prompt": prompt}
+        try:
+            model = _resolve_requested_model(app, "")
+            base_url = normalize_base_url(os.environ.get("NEWAPI_BASE_URL", "") or DEFAULT_BASE_URL)
+        except ConfigError as exc:
+            return {"status": f"失败：{exc}", "task_created": False, "prompt": prompt}
+        book = app.config["WORKSPACE_BOOK"]
+        agent_id = str(item.get("agent_id") or "executor").strip() or "executor"
+        task = Task(
+            text=prompt,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            workspace=app.config["WORKSPACE_STATE"],
+            allowlist=os.environ.get("FETCH_ALLOWLIST", ""),
+            model_timeout=app.config["MODEL_TIMEOUT"],
+            temperature=app.config["MODELS"].temperature_of(model),
+            workspace_name=book.active_name(),
+            on_change=app.config["TASK_STORE"].save_task,
+        )
+        task.agent_id = agent_id
+        task.platform = hub
+        task.inflight = True
+        with app.config["TASK_LOCK"]:
+            app.config["TASKS"][task.id] = task
+        hub.audit("task.create", f"定时任务 {item.get('name') or ''} / {task.title} / agent={agent_id}")
+        _start(app, task)
+        return {
+            "status": "已开始执行",
+            "task_created": True,
+            "task_id": task.id,
+            "prompt": prompt,
+        }
 
     hub.set_job_handler(_due_job)
     hub.start_scheduler()

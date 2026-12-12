@@ -1052,6 +1052,9 @@ class ProjectFileTests(unittest.TestCase):
         for path in ROOT.rglob("*"):
             if not path.is_file() or ".git" in path.parts or ".venv" in path.parts:
                 continue
+            # 本机 .env 本来就是放密钥的地方，而且不会进仓库。
+            if path.name == ".env":
+                continue
             if path.suffix.lower() in {".png", ".docx", ".zip"}:
                 continue
             blob = path.read_text(encoding="utf-8", errors="ignore")

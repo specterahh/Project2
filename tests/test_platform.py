@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import sys
@@ -252,9 +253,11 @@ class PlatformApiTests(unittest.TestCase):
         )
         self.assertEqual(created.status_code, 200, created.get_data(as_text=True))
         schedule_id = created.get_json()["schedule"]["id"]
-        ran = self.client.post("/api/platform/schedules/run", json={"id": schedule_id})
+        with mock.patch.dict("os.environ", {"NEWAPI_API_KEY": ""}, clear=False):
+            ran = self.client.post("/api/platform/schedules/run", json={"id": schedule_id})
         self.assertEqual(ran.status_code, 200, ran.get_data(as_text=True))
-        self.assertIn("触发", ran.get_json()["result"]["status"])
+        self.assertIn("密钥", ran.get_json()["result"]["status"])
+        self.assertFalse(ran.get_json()["result"]["task_created"])
 
         switched = self.client.post("/api/platform/users/switch", json={"id": "viewer"})
         self.assertEqual(switched.status_code, 200)
@@ -264,6 +267,25 @@ class PlatformApiTests(unittest.TestCase):
         )
         self.assertEqual(blocked.status_code, 403)
         self.client.post("/api/platform/users/switch", json={"id": "admin"})
+
+
+    def test_schedule_starts_task_when_local_key_exists(self):
+        created = self.client.post(
+            "/api/platform/schedules",
+            json={"name": "有密钥", "prompt": "只回复收到，不要写文件", "every_minutes": 30, "agent_id": "executor"},
+        )
+        self.assertEqual(created.status_code, 200, created.get_data(as_text=True))
+        schedule_id = created.get_json()["schedule"]["id"]
+        with mock.patch.dict("os.environ", {"NEWAPI_API_KEY": "sk-test-local"}, clear=False):
+            with mock.patch.object(app_module, "run_task", lambda task, confirm_timeout=600: None):
+                ran = self.client.post("/api/platform/schedules/run", json={"id": schedule_id})
+        self.assertEqual(ran.status_code, 200, ran.get_data(as_text=True))
+        result = ran.get_json()["result"]
+        self.assertEqual(result["status"], "已开始执行")
+        self.assertTrue(result["task_created"])
+        self.assertTrue(result.get("task_id"))
+        listed = self.client.get("/api/tasks").get_json()["tasks"]
+        self.assertTrue(any(item.get("id") == result["task_id"] for item in listed))
 
     def test_index_exposes_platform_nav(self):
         page = self.client.get("/").get_data(as_text=True)
