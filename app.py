@@ -17,6 +17,7 @@ import models_config
 import task_store
 import tools
 import workspace_config
+import platform_hub
 from agent_loop import (
     DEFAULT_BASE_URL,
     ConfigError,
@@ -120,6 +121,24 @@ def create_app(
         preferred,
     )
 
+    hub_path = None
+    if store_path is not None:
+        hub_path = Path(store_path).with_name(platform_hub.PLATFORM_DB)
+    elif settings_path is not None:
+        hub_path = Path(settings_path).with_name(platform_hub.PLATFORM_DB)
+    elif workspace is None:
+        hub_path = install / platform_hub.PLATFORM_DB
+    hub = platform_hub.PlatformHub(path=hub_path)
+    hub.open()
+    app.config["PLATFORM"] = hub
+
+    def _due_job(item):
+        # 定时触发只记审计，真正跑模型需要密钥；页面上可点「立即执行」看效果
+        return {"status": "已登记触发", "task_created": False, "prompt": item.get("prompt") or ""}
+
+    hub.set_job_handler(_due_job)
+    hub.start_scheduler()
+
     @app.get("/")
     def index():
         return render_template("index.html")
@@ -131,11 +150,13 @@ def create_app(
     @app.get("/api/config")
     def config():
         base = os.environ.get("NEWAPI_BASE_URL", DEFAULT_BASE_URL).strip() or DEFAULT_BASE_URL
+        hub = app.config["PLATFORM"]
         return jsonify(
             ok=True,
             base_url=base,
             has_env_key=bool(os.environ.get("NEWAPI_API_KEY", "").strip()),
             history_error=app.config.get("HISTORY_ERROR") or "",
+            platform_user=hub._user_public(hub.current_user_id),
             **app.config["MODELS"].public(),
             **_workspace_public(app),
         )
@@ -287,6 +308,9 @@ def create_app(
 
     @app.post("/api/tasks")
     def create_task():
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能发起任务。", code="forbidden"), 403
         data = request.get_json(silent=True) or {}
         text = str(data.get("task") or "").strip()
         if not text:
@@ -300,6 +324,7 @@ def create_app(
         except ConfigError as exc:
             return jsonify(ok=False, error=str(exc), code="config"), 400
         book = app.config["WORKSPACE_BOOK"]
+        agent_id = str(data.get("agent_id") or "executor").strip() or "executor"
         task = Task(
             text=text,
             model=model,
@@ -312,9 +337,12 @@ def create_app(
             workspace_name=book.active_name(),
             on_change=app.config["TASK_STORE"].save_task,
         )
+        task.agent_id = agent_id
+        task.platform = hub
         task.inflight = True
         with app.config["TASK_LOCK"]:
             app.config["TASKS"][task.id] = task
+        hub.audit("task.create", f"{task.title} / agent={agent_id}")
         _start(app, task)
         return jsonify(ok=True, task=task.to_public())
 
@@ -327,6 +355,9 @@ def create_app(
 
     @app.post("/api/tasks/<task_id>/confirm")
     def confirm(task_id: str):
+        hub = app.config["PLATFORM"]
+        if not hub.can("confirm_write"):
+            return jsonify(ok=False, error="当前用户不能确认写入。", code="forbidden"), 403
         task = _task(app, task_id)
         if task is None:
             return jsonify(ok=False, error="没有这个任务。"), 404
@@ -343,6 +374,9 @@ def create_app(
 
     @app.post("/api/tasks/<task_id>/followup")
     def followup(task_id: str):
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能追问。", code="forbidden"), 403
         task = _task(app, task_id)
         if task is None:
             return jsonify(ok=False, error="没有这个任务。"), 404
@@ -450,6 +484,169 @@ def create_app(
             abort(404)
         return send_file(target, as_attachment=True, download_name=target.name)
 
+
+
+    @app.get("/api/platform")
+    def platform_home():
+        hub = app.config["PLATFORM"]
+        with app.config["TASK_LOCK"]:
+            tasks = list(app.config["TASKS"].values())
+        data = hub.public()
+        data["monitor"] = hub.monitor_with_tasks(tasks)
+        data["store_stats"] = {
+            "event_write_count": getattr(app.config["TASK_STORE"], "event_write_count", 0),
+            "event_delete_all_count": getattr(app.config["TASK_STORE"], "event_delete_all_count", 0),
+        }
+        return jsonify(data)
+
+    @app.post("/api/platform/agents/toggle")
+    def platform_agent_toggle():
+        hub = app.config["PLATFORM"]
+        data = request.get_json(silent=True) or {}
+        try:
+            agent = hub.set_agent_enabled(str(data.get("id") or ""), bool(data.get("enabled")))
+        except platform_hub.PlatformError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = hub.public()
+        payload["agent"] = agent
+        return jsonify(payload)
+
+    @app.post("/api/platform/agents/handoff")
+    def platform_agent_handoff():
+        hub = app.config["PLATFORM"]
+        data = request.get_json(silent=True) or {}
+        try:
+            item = hub.handoff(
+                str(data.get("task_id") or ""),
+                str(data.get("from_agent") or ""),
+                str(data.get("to_agent") or ""),
+                str(data.get("reason") or ""),
+            )
+        except platform_hub.PlatformError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        task = _task(app, str(data.get("task_id") or ""))
+        if task is not None:
+            task.agent_id = item["to_agent"]
+            task.add_event(
+                "handoff",
+                summary=f"{item['from_name']} → {item['to_name']}：{item['reason']}",
+                from_agent=item["from_agent"],
+                to_agent=item["to_agent"],
+            )
+        payload = hub.public()
+        payload["handoff"] = item
+        return jsonify(payload)
+
+    @app.post("/api/platform/skills/toggle")
+    def platform_skill_toggle():
+        hub = app.config["PLATFORM"]
+        data = request.get_json(silent=True) or {}
+        try:
+            skill = hub.set_skill_enabled(str(data.get("id") or ""), bool(data.get("enabled")))
+        except platform_hub.PlatformError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = hub.public()
+        payload["skill"] = skill
+        return jsonify(payload)
+
+    @app.post("/api/platform/mcp/toggle")
+    def platform_mcp_toggle():
+        hub = app.config["PLATFORM"]
+        data = request.get_json(silent=True) or {}
+        try:
+            server = hub.set_mcp_enabled(str(data.get("id") or ""), bool(data.get("enabled")))
+        except platform_hub.PlatformError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = hub.public()
+        payload["server"] = server
+        return jsonify(payload)
+
+    @app.post("/api/platform/mcp/add")
+    def platform_mcp_add():
+        hub = app.config["PLATFORM"]
+        data = request.get_json(silent=True) or {}
+        try:
+            server = hub.add_mcp_server(
+                str(data.get("name") or ""),
+                str(data.get("endpoint") or ""),
+                str(data.get("transport") or "sse"),
+            )
+        except platform_hub.PlatformError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = hub.public()
+        payload["server"] = server
+        return jsonify(payload)
+
+    @app.post("/api/platform/mcp/call")
+    def platform_mcp_call():
+        hub = app.config["PLATFORM"]
+        data = request.get_json(silent=True) or {}
+        try:
+            result = hub.call_mcp_tool(
+                str(data.get("server_id") or ""),
+                str(data.get("tool") or ""),
+                data.get("arguments") if isinstance(data.get("arguments"), dict) else {},
+            )
+        except platform_hub.PlatformError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = hub.public()
+        payload["call"] = result
+        return jsonify(payload)
+
+    @app.post("/api/platform/schedules")
+    def platform_schedule_add():
+        hub = app.config["PLATFORM"]
+        data = request.get_json(silent=True) or {}
+        try:
+            item = hub.add_schedule(
+                str(data.get("name") or ""),
+                str(data.get("prompt") or ""),
+                data.get("every_minutes") or 60,
+                str(data.get("agent_id") or "executor"),
+            )
+        except platform_hub.PlatformError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = hub.public()
+        payload["schedule"] = item
+        return jsonify(payload)
+
+    @app.post("/api/platform/schedules/toggle")
+    def platform_schedule_toggle():
+        hub = app.config["PLATFORM"]
+        data = request.get_json(silent=True) or {}
+        try:
+            item = hub.set_schedule_enabled(str(data.get("id") or ""), bool(data.get("enabled")))
+        except platform_hub.PlatformError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = hub.public()
+        payload["schedule"] = item
+        return jsonify(payload)
+
+    @app.post("/api/platform/schedules/run")
+    def platform_schedule_run():
+        hub = app.config["PLATFORM"]
+        data = request.get_json(silent=True) or {}
+        try:
+            result = hub.run_schedule_now(str(data.get("id") or ""))
+        except platform_hub.PlatformError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = hub.public()
+        payload["result"] = result
+        return jsonify(payload)
+
+    @app.post("/api/platform/users/switch")
+    def platform_user_switch():
+        hub = app.config["PLATFORM"]
+        data = request.get_json(silent=True) or {}
+        try:
+            user = hub.switch_user(str(data.get("id") or ""))
+        except platform_hub.PlatformError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = hub.public()
+        payload["current_user"] = user
+        return jsonify(payload)
+
+
     return app
 
 
@@ -532,6 +729,7 @@ def _load_tasks(store: task_store.TaskStore, workspace) -> dict:
         return loaded
     for record in records:
         task = Task.from_record(record, workspace, on_change=store.save_task)
+        task.platform = None
         if task.status in {"running", "awaiting_confirmation"}:
             task.status = "interrupted"
             task.pending = None

@@ -23,3 +23,8 @@ office_tasks.sqlite-shm
 dist/
 build/
 *.exe
+
+platform_hub.sqlite
+platform_hub.sqlite-journal
+platform_hub.sqlite-wal
+platform_hub.sqlite-shm

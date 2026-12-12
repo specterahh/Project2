@@ -11,7 +11,17 @@
 <body>
 <header class="top">
   <p class="brand">办公助手</p>
+  <nav class="top-nav" id="top-nav" aria-label="主视图">
+    <button type="button" class="nav-tab is-on" data-view="task">当前任务</button>
+    <button type="button" class="nav-tab" data-view="agents">多 Agent</button>
+    <button type="button" class="nav-tab" data-view="skills">技能</button>
+    <button type="button" class="nav-tab" data-view="mcp">MCP</button>
+    <button type="button" class="nav-tab" data-view="schedules">定时任务</button>
+    <button type="button" class="nav-tab" data-view="users">用户权限</button>
+    <button type="button" class="nav-tab" data-view="monitor">运行监控</button>
+  </nav>
   <div class="top-meta">
+    <p class="pill" id="header-user"><span>用户</span> <strong id="header-user-name">管理员</strong></p>
     <p class="pill" id="header-workspace"><span>工作区</span> <strong id="header-workspace-name">…</strong></p>
     <p class="pill" id="header-model"><span>模型</span> <strong id="header-model-name">deepseek-flash</strong></p>
   </div>
@@ -23,6 +33,10 @@
       <h2>新任务</h2>
       <label for="task">要做的事</label>
       <textarea id="task" rows="5"></textarea>
+      <label for="task-agent">交给哪个智能体</label>
+      <select id="task-agent">
+        <option value="executor">办公执行官</option>
+      </select>
       <div class="row">
         <button type="button" class="primary" id="start">开始处理</button>
       </div>
@@ -89,63 +103,145 @@
   </aside>
 
   <main class="card stage">
-    <div id="banner" class="banner" hidden></div>
-    <div id="empty" class="empty">
-      <p class="empty-title">还没有打开的任务</p>
-      <ol class="phases static">
-        <li>规划</li>
-        <li>执行</li>
-        <li>交付</li>
-      </ol>
-    </div>
-    <div id="work" hidden>
-      <div class="stage-head">
-        <div>
-          <h2 id="task-title">任务</h2>
-          <p id="task-meta" class="task-meta"></p>
-        </div>
-        <div class="stage-actions">
-          <p id="task-status" class="status" aria-live="polite"></p>
-          <button type="button" class="ghost tiny" id="cancel" hidden>取消任务</button>
-        </div>
+    <div id="view-task">
+      <div id="banner" class="banner" hidden></div>
+      <div id="empty" class="empty">
+        <p class="empty-title">还没有打开的任务</p>
+        <ol class="phases static">
+          <li>规划</li>
+          <li>执行</li>
+          <li>交付</li>
+        </ol>
       </div>
-      <ol class="phases" id="phases">
-        <li data-phase="planning">规划</li>
-        <li data-phase="acting">执行</li>
-        <li data-phase="delivering">交付</li>
-      </ol>
-      <section>
-        <h3>计划</h3>
-        <ol id="plan" class="plan"><li class="muted">还没有步骤</li></ol>
-      </section>
-      <section>
-        <h3>过程</h3>
-        <ol id="timeline" class="timeline" aria-live="polite"></ol>
-      </section>
-      <section id="confirm" class="confirm" hidden>
-        <div class="confirm-head">
-          <h3 id="confirm-title">写入前确认</h3>
-          <span id="confirm-kind" class="type" hidden></span>
+      <div id="work" hidden>
+        <div class="stage-head">
+          <div>
+            <h2 id="task-title">任务</h2>
+            <p id="task-meta" class="task-meta"></p>
+          </div>
+          <div class="stage-actions">
+            <p id="task-status" class="status" aria-live="polite"></p>
+            <button type="button" class="ghost tiny" id="cancel" hidden>取消任务</button>
+          </div>
         </div>
-        <div id="confirm-files"></div>
-        <p id="confirm-meta" class="hint"></p>
-        <div id="confirm-view" class="confirm-view"></div>
-        <pre id="confirm-preview"></pre>
-        <label class="check" id="docx-toggle"><input type="checkbox" id="also-docx"> 同时导出 Word（.docx）</label>
-        <div class="row">
-          <button type="button" class="primary" id="approve">确认写入</button>
-          <button type="button" class="ghost" id="reject">先不写</button>
-          <button type="button" class="ghost" id="cancel-confirm">取消任务</button>
-        </div>
-      </section>
-      <section class="follow">
-        <label for="followup">继续问这件事</label>
-        <textarea id="followup" rows="3"></textarea>
-        <p id="followup-note" class="followup-note" hidden></p>
-        <div class="row">
-          <button type="button" class="primary" id="send-followup" disabled>继续</button>
-        </div>
-      </section>
+        <ol class="phases" id="phases">
+          <li data-phase="planning">规划</li>
+          <li data-phase="acting">执行</li>
+          <li data-phase="delivering">交付</li>
+        </ol>
+        <section>
+          <h3>计划</h3>
+          <ol id="plan" class="plan"><li class="muted">还没有步骤</li></ol>
+        </section>
+        <section>
+          <h3>过程</h3>
+          <ol id="timeline" class="timeline" aria-live="polite"></ol>
+        </section>
+        <section id="confirm" class="confirm" hidden>
+          <div class="confirm-head">
+            <h3 id="confirm-title">写入前确认</h3>
+            <span id="confirm-kind" class="type" hidden></span>
+          </div>
+          <div id="confirm-files"></div>
+          <p id="confirm-meta" class="hint"></p>
+          <div id="confirm-view" class="confirm-view"></div>
+          <pre id="confirm-preview"></pre>
+          <label class="check" id="docx-toggle"><input type="checkbox" id="also-docx"> 同时导出 Word（.docx）</label>
+          <div class="row">
+            <button type="button" class="primary" id="approve">确认写入</button>
+            <button type="button" class="ghost" id="reject">先不写</button>
+            <button type="button" class="ghost" id="cancel-confirm">取消任务</button>
+          </div>
+        </section>
+        <section class="follow">
+          <label for="followup">继续问这件事</label>
+          <textarea id="followup" rows="3"></textarea>
+          <p id="followup-note" class="followup-note" hidden></p>
+          <div class="row">
+            <button type="button" class="primary" id="send-followup" disabled>继续</button>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <div id="view-agents" class="platform-view" hidden>
+      <h2>多 Agent 协作</h2>
+      <p class="lead">四个内置智能体可开关。任务可指定执行官；页面上也能做一次交接，过程里会留下记录。</p>
+      <div id="agent-list" class="stack"></div>
+      <h3>手动交接</h3>
+      <div class="form-grid">
+        <label>任务 ID（可从任务记录点开后复制）<input id="handoff-task" spellcheck="false"></label>
+        <label>从<select id="handoff-from"></select></label>
+        <label>到<select id="handoff-to"></select></label>
+        <label>原因<input id="handoff-reason" placeholder="例如：材料读完了，交给撰写"></label>
+      </div>
+      <div class="row">
+        <button type="button" class="primary" id="handoff-run">执行交接</button>
+      </div>
+      <p class="hint" id="agents-note" hidden></p>
+      <h3>最近交接</h3>
+      <div id="handoff-list" class="stack"></div>
+    </div>
+
+    <div id="view-skills" class="platform-view" hidden>
+      <h2>Skill 技能系统</h2>
+      <p class="lead">打开的技能会在下一轮任务里写进系统提示，相当于给助手加说明书。参考常见 Agent 产品的 Skill / 插件包。</p>
+      <div id="skill-list" class="stack"></div>
+      <p class="hint" id="skills-note" hidden></p>
+    </div>
+
+    <div id="view-mcp" class="platform-view" hidden>
+      <h2>MCP 工具生态</h2>
+      <p class="lead">可接入 MCP 风格的工具服务。下面两个是内置演示通道；也可以登记一个地址做探测。</p>
+      <div id="mcp-list" class="stack"></div>
+      <h3>登记 MCP 服务</h3>
+      <div class="form-grid">
+        <label>名称<input id="mcp-name" maxlength="40"></label>
+        <label>传输<select id="mcp-transport"><option value="sse">sse</option><option value="stdio">stdio</option><option value="builtin">builtin</option></select></label>
+        <label>地址 / 命令<input id="mcp-endpoint" spellcheck="false" placeholder="https://… 或 command"></label>
+      </div>
+      <div class="row">
+        <button type="button" class="primary" id="mcp-add">添加</button>
+        <button type="button" class="ghost" id="mcp-ping">探测工作区 MCP</button>
+      </div>
+      <p class="hint" id="mcp-note" hidden></p>
+      <h3>工具目录</h3>
+      <div id="mcp-tools" class="stack"></div>
+    </div>
+
+    <div id="view-schedules" class="platform-view" hidden>
+      <h2>定时任务与自动化</h2>
+      <p class="lead">按间隔登记要做的事。到点会写入审计；本机有密钥时可再接到真实任务。</p>
+      <div id="schedule-list" class="stack"></div>
+      <h3>新建定时</h3>
+      <div class="form-grid">
+        <label>名称<input id="schedule-name" maxlength="40"></label>
+        <label>间隔（分钟）<input id="schedule-minutes" type="number" min="1" max="1440" value="60"></label>
+        <label>智能体<select id="schedule-agent"></select></label>
+        <label>要做的事<textarea id="schedule-prompt" rows="3"></textarea></label>
+      </div>
+      <div class="row">
+        <button type="button" class="primary" id="schedule-add">添加定时任务</button>
+      </div>
+      <p class="hint" id="schedules-note" hidden></p>
+    </div>
+
+    <div id="view-users" class="platform-view" hidden>
+      <h2>多用户与权限</h2>
+      <p class="lead">本地演示三个角色：管理员、经办人、只读访客。切换后，发起任务和确认写入会按权限拦住。</p>
+      <div id="user-list" class="stack"></div>
+      <p class="hint" id="users-note" hidden></p>
+    </div>
+
+    <div id="view-monitor" class="platform-view" hidden>
+      <h2>操作审计和运行监控</h2>
+      <p class="lead">平台操作会记进审计。下面是当前开关与任务状态汇总。</p>
+      <div id="monitor-cards" class="monitor-grid"></div>
+      <h3>最近审计</h3>
+      <div id="audit-list" class="stack"></div>
+      <div class="row">
+        <button type="button" class="ghost" id="monitor-refresh">刷新</button>
+      </div>
     </div>
   </main>
 

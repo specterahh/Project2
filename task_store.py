@@ -2,6 +2,8 @@
 
 重启之后还能看到任务、过程、说过的话和交付物。密钥不写进这个文件。
 文件读不了或写不了时，给出人能看懂的原因，不把页面弄没。
+
+状态变化或新事件只更新/追加改动的部分，不再每次删掉整表事件再重写。
 """
 
 from __future__ import annotations
@@ -24,7 +26,10 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS turns ("
     "task_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, "
     "PRIMARY KEY (task_id, seq))",
+    "CREATE TABLE IF NOT EXISTS store_meta ("
+    "key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
+STORE_VERSION = "2"
 
 
 class StoreError(Exception):
@@ -37,6 +42,11 @@ class TaskStore:
         self.error = ""
         self._memory: dict[str, str] | None = {} if path is None else None
         self._lock = threading.Lock()
+        # 测试和监控用：真正写入 events 表的次数（插入或内容有变的更新）
+        self.event_write_count = 0
+        self.event_delete_all_count = 0
+        self._persisted_events: dict[str, dict[int, str]] = {}
+        self._persisted_turns: dict[str, dict[int, tuple[str, str]]] = {}
         if self.path is not None and self.path.exists():
             self._probe()
 
@@ -78,6 +88,7 @@ class TaskStore:
                     self._ensure(conn)
                     for record in records:
                         _overlay_parts(conn, record)
+                        self._remember_persisted(conn, str(record.get("id") or ""))
             except sqlite3.DatabaseError:
                 self.error = _corrupt_message(self.path)
             except OSError as exc:
@@ -103,12 +114,14 @@ class TaskStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self._session() as conn:
                 self._ensure(conn)
+                # 任务主记录仍更新；事件和对话只同步有变化的行
+                slim = _slim_payload(payload)
                 conn.execute(
                     "INSERT INTO tasks (id, created_at, payload) VALUES (?, ?, ?) "
                     "ON CONFLICT(id) DO UPDATE SET created_at = excluded.created_at, payload = excluded.payload",
-                    (task_id, created_at, payload),
+                    (task_id, created_at, slim),
                 )
-                _replace_parts(conn, task_id, payload)
+                _sync_parts(self, conn, task_id, payload)
         except sqlite3.DatabaseError as exc:
             self.error = _corrupt_message(self.path)
             raise StoreError(self.error) from exc
@@ -136,6 +149,37 @@ class TaskStore:
     def _ensure(self, conn: sqlite3.Connection) -> None:
         for statement in _SCHEMA:
             conn.execute(statement)
+        row = conn.execute("SELECT value FROM store_meta WHERE key = 'version'").fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO store_meta (key, value) VALUES ('version', ?)",
+                (STORE_VERSION,),
+            )
+        elif str(row[0]) != STORE_VERSION:
+            conn.execute(
+                "UPDATE store_meta SET value = ? WHERE key = 'version'",
+                (STORE_VERSION,),
+            )
+
+    def _remember_persisted(self, conn: sqlite3.Connection, task_id: str) -> None:
+        if not task_id:
+            return
+        events = {
+            int(seq): str(payload)
+            for seq, payload in conn.execute(
+                "SELECT seq, payload FROM events WHERE task_id = ?",
+                (task_id,),
+            )
+        }
+        turns = {
+            int(seq): (str(role), str(content))
+            for seq, role, content in conn.execute(
+                "SELECT seq, role, content FROM turns WHERE task_id = ?",
+                (task_id,),
+            )
+        }
+        self._persisted_events[task_id] = events
+        self._persisted_turns[task_id] = turns
 
     def _connect(self) -> sqlite3.Connection:
         if self.path is None:
@@ -165,38 +209,78 @@ def _corrupt_message(path: Path | None) -> str:
     )
 
 
-def _replace_parts(conn: sqlite3.Connection, task_id: str, payload: str) -> None:
+def _slim_payload(payload: str) -> str:
+    """主表里不重复塞完整事件列表，事件以 events 表为准；旧库仍可读。"""
+    try:
+        record = json.loads(payload)
+    except json.JSONDecodeError:
+        return payload
+    if not isinstance(record, dict):
+        return payload
+    slim = dict(record)
+    # 保留条数提示，完整内容在 events / turns
+    events = slim.get("events") if isinstance(slim.get("events"), list) else []
+    slim["events"] = []
+    slim["event_count"] = len(events)
+    return json.dumps(slim, ensure_ascii=False)
+
+
+def _sync_parts(store: TaskStore, conn: sqlite3.Connection, task_id: str, payload: str) -> None:
     try:
         record = json.loads(payload)
     except json.JSONDecodeError:
         return
     if not isinstance(record, dict):
         return
-    conn.execute("DELETE FROM events WHERE task_id = ?", (task_id,))
-    conn.execute("DELETE FROM turns WHERE task_id = ?", (task_id,))
     events = record.get("events") if isinstance(record.get("events"), list) else []
-    for seq, event in enumerate(events, start=1):
+    known = store._persisted_events.setdefault(task_id, {})
+    seen: set[int] = set()
+    for index, event in enumerate(events, start=1):
         if not isinstance(event, dict):
             continue
+        try:
+            seq = int(event.get("id") or index)
+        except (TypeError, ValueError):
+            seq = index
+        seen.add(seq)
+        blob = json.dumps(event, ensure_ascii=False)
+        kind = str(event.get("kind") or "")
+        previous = known.get(seq)
+        if previous == blob:
+            continue
         conn.execute(
-            "INSERT INTO events (task_id, seq, kind, payload) VALUES (?, ?, ?, ?)",
-            (task_id, seq, str(event.get("kind") or ""), json.dumps(event, ensure_ascii=False)),
+            "INSERT INTO events (task_id, seq, kind, payload) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(task_id, seq) DO UPDATE SET kind = excluded.kind, payload = excluded.payload",
+            (task_id, seq, kind, blob),
         )
-    seq = 0
-    texts = record.get("user_texts") if isinstance(record.get("user_texts"), list) else []
-    for text in texts:
-        seq += 1
+        known[seq] = blob
+        store.event_write_count += 1
+
+    # 对话按事件顺序追加/更新，不再整表删除
+    turns_known = store._persisted_turns.setdefault(task_id, {})
+    for index, event in enumerate(events, start=1):
+        if not isinstance(event, dict):
+            continue
+        kind = str(event.get("kind") or "")
+        if kind not in {"user", "assistant"}:
+            continue
+        content = str(event.get("content") or "")
+        if not content:
+            continue
+        try:
+            seq = int(event.get("id") or index)
+        except (TypeError, ValueError):
+            seq = index
+        role = "user" if kind == "user" else "assistant"
+        previous = turns_known.get(seq)
+        if previous == (role, content):
+            continue
         conn.execute(
-            "INSERT INTO turns (task_id, seq, role, content) VALUES (?, ?, ?, ?)",
-            (task_id, seq, "user", str(text)),
+            "INSERT INTO turns (task_id, seq, role, content) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(task_id, seq) DO UPDATE SET role = excluded.role, content = excluded.content",
+            (task_id, seq, role, content),
         )
-    for event in events:
-        if isinstance(event, dict) and event.get("kind") == "assistant" and event.get("content"):
-            seq += 1
-            conn.execute(
-                "INSERT INTO turns (task_id, seq, role, content) VALUES (?, ?, ?, ?)",
-                (task_id, seq, "assistant", str(event.get("content"))),
-            )
+        turns_known[seq] = (role, content)
 
 
 def _overlay_parts(conn: sqlite3.Connection, record: dict) -> None:
@@ -225,6 +309,8 @@ def _overlay_parts(conn: sqlite3.Connection, record: dict) -> None:
                 events.append(event)
         if events:
             record["events"] = events
+    elif not isinstance(record.get("events"), list):
+        record["events"] = []
     if turn_rows:
         conversation = [{"role": str(role), "content": str(content)} for role, content in turn_rows]
         record["conversation"] = conversation

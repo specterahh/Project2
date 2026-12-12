@@ -340,3 +340,98 @@ a.ghost {
   }
   @keyframes pulse { 50% { opacity: 0.35; } }
 }
+
+
+.top {
+  flex-wrap: wrap;
+}
+.top-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1 1 auto;
+  justify-content: center;
+}
+.nav-tab {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255,255,255,0.18);
+  background: rgba(255,255,255,0.06);
+  color: var(--top-ink);
+  font-size: 13px;
+}
+.nav-tab.is-on {
+  background: #f4efe6;
+  color: #142a44;
+  border-color: transparent;
+  font-weight: 650;
+}
+.platform-view .lead { margin-top: 4px; }
+.form-grid {
+  display: grid;
+  gap: 8px 12px;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  margin-top: 8px;
+}
+.form-grid label { margin: 0; }
+.platform-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  background: #faf7f2;
+}
+.platform-card h4 {
+  margin: 0 0 6px;
+  font-size: 15px;
+}
+.platform-card .meta {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.platform-card .row { margin-top: 10px; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  background: #fff;
+}
+.chip.is-live { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+.chip.is-off { background: #f3eee6; color: var(--muted); }
+.monitor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin: 12px 0 18px;
+}
+.monitor-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  background: #fff;
+}
+.monitor-card strong {
+  display: block;
+  font-size: 22px;
+  margin-top: 4px;
+}
+.monitor-card span {
+  font-size: 12px;
+  color: var(--muted);
+}
+.audit-item, .handoff-item {
+  border-left: 3px solid var(--accent);
+  padding: 8px 10px;
+  background: #faf7f2;
+  border-radius: 0 10px 10px 0;
+  font-size: 13px;
+}
+.audit-item .when, .handoff-item .when {
+  color: var(--muted);
+  font-size: 12px;
+}

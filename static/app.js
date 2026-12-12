@@ -65,6 +65,7 @@ function saveSettings() {
 
 async function boot() {
   loadSettings();
+  bindPlatformNav();
   try {
     const config = await getJSON("/api/config");
     if (!baseInput.value.trim()) baseInput.value = config.base_url;
@@ -72,11 +73,13 @@ async function boot() {
     applyWorkspace(config);
     paintHistoryError(config.history_error);
     if (config.model_warning) setModelNote(config.model_warning, true);
+    if (config.platform_user) paintCurrentUser(config.platform_user);
   } catch (err) {
     showBanner("页面没有读到配置", "刷新看看。如果刚启动，等一两秒再试。");
   }
   const listed = await refreshList();
   if (listed.length) selectTask(listed[0].id);
+  await refreshPlatform();
 }
 
 async function getJSON(url, options) {
@@ -425,7 +428,11 @@ async function startTask() {
   hideBanner();
   $("start").disabled = true;
   try {
-    const data = await postJSON("/api/tasks", connectionBody({ task: text }));
+    const agentSelect = document.getElementById("task-agent");
+    const data = await postJSON("/api/tasks", connectionBody({
+      task: text,
+      agent_id: agentSelect ? agentSelect.value : "executor",
+    }));
     await refreshList();
     selectTask(data.task.id);
   } catch (err) {
@@ -663,12 +670,13 @@ function eventTitle(event) {
   if (event.kind === "note") return (event.summary || "").includes("取消") ? "取消" : "记录";
   if (event.kind === "error") return "出错";
   if (event.kind === "tool") return TOOL_LABEL[event.name] || event.name || "工具";
+  if (event.kind === "handoff") return "智能体交接";
   return "记录";
 }
 
 function eventBody(event) {
   let text = "";
-  if (event.kind === "tool" || event.kind === "note") text = event.summary || "";
+  if (event.kind === "tool" || event.kind === "note" || event.kind === "handoff") text = event.summary || "";
   else if (event.kind === "error") text = [event.message, event.hint].filter(Boolean).join(" ");
   else text = event.content || "";
   if (event.verify === "ok") text = text ? text + " · 已核对" : "已核对";
@@ -1104,3 +1112,452 @@ $("followup").addEventListener("keydown", (event) => {
 });
 
 boot();
+
+
+/* ---- 工作平台 ---- */
+let platformState = null;
+let currentView = "task";
+
+function bindPlatformNav() {
+  document.querySelectorAll(".nav-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+  const handoffBtn = document.getElementById("handoff-run");
+  if (handoffBtn) handoffBtn.addEventListener("click", runHandoff);
+  const mcpAdd = document.getElementById("mcp-add");
+  if (mcpAdd) mcpAdd.addEventListener("click", addMcp);
+  const mcpPing = document.getElementById("mcp-ping");
+  if (mcpPing) mcpPing.addEventListener("click", pingMcp);
+  const scheduleAdd = document.getElementById("schedule-add");
+  if (scheduleAdd) scheduleAdd.addEventListener("click", addSchedule);
+  const monitorRefresh = document.getElementById("monitor-refresh");
+  if (monitorRefresh) monitorRefresh.addEventListener("click", refreshPlatform);
+}
+
+function switchView(name) {
+  currentView = name || "task";
+  document.querySelectorAll(".nav-tab").forEach((btn) => {
+    btn.classList.toggle("is-on", btn.dataset.view === currentView);
+  });
+  const taskView = document.getElementById("view-task");
+  if (taskView) taskView.hidden = currentView !== "task";
+  ["agents", "skills", "mcp", "schedules", "users", "monitor"].forEach((key) => {
+    const el = document.getElementById("view-" + key);
+    if (el) el.hidden = currentView !== key;
+  });
+  if (currentView !== "task") refreshPlatform();
+}
+
+function paintCurrentUser(user) {
+  const name = document.getElementById("header-user-name");
+  if (name && user) name.textContent = user.name || user.id || "—";
+}
+
+function setPlatformNote(id, text, isError) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = "";
+    el.classList.remove("is-error");
+    return;
+  }
+  el.hidden = false;
+  el.textContent = text;
+  el.classList.toggle("is-error", !!isError);
+}
+
+async function refreshPlatform() {
+  try {
+    const data = await getJSON("/api/platform");
+    platformState = data;
+    paintCurrentUser(data.current_user);
+    paintAgents(data);
+    paintSkills(data);
+    paintMcp(data);
+    paintSchedules(data);
+    paintUsers(data);
+    paintMonitor(data);
+  } catch (err) {
+    setPlatformNote("agents-note", err.message || String(err), true);
+  }
+}
+
+function paintAgents(data) {
+  const box = document.getElementById("agent-list");
+  const from = document.getElementById("handoff-from");
+  const to = document.getElementById("handoff-to");
+  const taskAgent = document.getElementById("task-agent");
+  const scheduleAgent = document.getElementById("schedule-agent");
+  if (!box) return;
+  const agents = data.agents || [];
+  box.innerHTML = "";
+  const fillSelect = (select) => {
+    if (!select) return;
+    const current = select.value;
+    select.innerHTML = "";
+    agents.forEach((agent) => {
+      const opt = document.createElement("option");
+      opt.value = agent.id;
+      opt.textContent = agent.name;
+      select.appendChild(opt);
+    });
+    if ([...select.options].some((o) => o.value === current)) select.value = current;
+  };
+  fillSelect(from);
+  fillSelect(to);
+  fillSelect(taskAgent);
+  fillSelect(scheduleAgent);
+  agents.forEach((agent) => {
+    const card = document.createElement("div");
+    card.className = "platform-card";
+    card.innerHTML = `<h4>${escapeHtml(agent.name)} <span class="chip ${agent.enabled ? "is-live" : "is-off"}">${agent.enabled ? "启用" : "关闭"}</span></h4>
+      <p class="meta">${escapeHtml(agent.role)} · ${escapeHtml(agent.description)}</p>`;
+    const row = document.createElement("div");
+    row.className = "row";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ghost tiny";
+    btn.textContent = agent.enabled ? "关闭" : "启用";
+    btn.addEventListener("click", async () => {
+      try {
+        await postJSON("/api/platform/agents/toggle", { id: agent.id, enabled: !agent.enabled });
+        await refreshPlatform();
+      } catch (err) {
+        setPlatformNote("agents-note", err.message || String(err), true);
+      }
+    });
+    row.appendChild(btn);
+    card.appendChild(row);
+    box.appendChild(card);
+  });
+  const handoffs = document.getElementById("handoff-list");
+  if (handoffs) {
+    handoffs.innerHTML = "";
+    const items = data.handoffs || [];
+    if (!items.length) {
+      handoffs.innerHTML = '<p class="muted">还没有交接。</p>';
+    } else {
+      items.forEach((item) => {
+        const el = document.createElement("div");
+        el.className = "handoff-item";
+        el.innerHTML = `<div class="when">${escapeHtml(item.at || "")}</div>
+          <div><strong>${escapeHtml(item.from_name || item.from_agent)}</strong> → <strong>${escapeHtml(item.to_name || item.to_agent)}</strong></div>
+          <div>${escapeHtml(item.reason || "")}</div>
+          <div class="meta">任务 ${escapeHtml(item.task_id || "—")}</div>`;
+        handoffs.appendChild(el);
+      });
+    }
+  }
+}
+
+async function runHandoff() {
+  const taskId = (document.getElementById("handoff-task") || {}).value || "";
+  const fromAgent = (document.getElementById("handoff-from") || {}).value || "";
+  const toAgent = (document.getElementById("handoff-to") || {}).value || "";
+  const reason = (document.getElementById("handoff-reason") || {}).value || "";
+  try {
+    await postJSON("/api/platform/agents/handoff", {
+      task_id: taskId.trim(),
+      from_agent: fromAgent,
+      to_agent: toAgent,
+      reason,
+    });
+    setPlatformNote("agents-note", "交接已记录。", false);
+    await refreshPlatform();
+    if (taskId.trim() && typeof activeId !== "undefined" && activeId === taskId.trim()) {
+      try { await watch(taskId.trim()); } catch (e) {}
+    }
+  } catch (err) {
+    setPlatformNote("agents-note", err.message || String(err), true);
+  }
+}
+
+function paintSkills(data) {
+  const box = document.getElementById("skill-list");
+  if (!box) return;
+  box.innerHTML = "";
+  (data.skills || []).forEach((skill) => {
+    const card = document.createElement("div");
+    card.className = "platform-card";
+    card.innerHTML = `<h4>${escapeHtml(skill.name)} <span class="chip ${skill.enabled ? "is-live" : "is-off"}">${skill.enabled ? "启用" : "关闭"}</span></h4>
+      <p class="meta">${escapeHtml(skill.description)}</p>
+      <p class="hint">${escapeHtml(skill.instructions)}</p>`;
+    const row = document.createElement("div");
+    row.className = "row";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ghost tiny";
+    btn.textContent = skill.enabled ? "关闭" : "启用";
+    btn.addEventListener("click", async () => {
+      try {
+        await postJSON("/api/platform/skills/toggle", { id: skill.id, enabled: !skill.enabled });
+        setPlatformNote("skills-note", "已更新。下一轮任务会带上当前启用的技能。", false);
+        await refreshPlatform();
+      } catch (err) {
+        setPlatformNote("skills-note", err.message || String(err), true);
+      }
+    });
+    row.appendChild(btn);
+    card.appendChild(row);
+    box.appendChild(card);
+  });
+}
+
+function paintMcp(data) {
+  const box = document.getElementById("mcp-list");
+  const toolsBox = document.getElementById("mcp-tools");
+  if (!box) return;
+  box.innerHTML = "";
+  const tools = [];
+  (data.mcp_servers || []).forEach((server) => {
+    const card = document.createElement("div");
+    card.className = "platform-card";
+    card.innerHTML = `<h4>${escapeHtml(server.name)} <span class="chip ${server.enabled ? "is-live" : "is-off"}">${escapeHtml(server.status || "")}</span></h4>
+      <p class="meta">${escapeHtml(server.transport)} · ${escapeHtml(server.endpoint)}</p>
+      <p class="hint">${escapeHtml(server.note || "")}</p>`;
+    const row = document.createElement("div");
+    row.className = "row";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ghost tiny";
+    btn.textContent = server.enabled ? "关闭" : "启用";
+    btn.addEventListener("click", async () => {
+      try {
+        await postJSON("/api/platform/mcp/toggle", { id: server.id, enabled: !server.enabled });
+        await refreshPlatform();
+      } catch (err) {
+        setPlatformNote("mcp-note", err.message || String(err), true);
+      }
+    });
+    row.appendChild(btn);
+    card.appendChild(row);
+    box.appendChild(card);
+    (server.tools || []).forEach((tool) => {
+      tools.push({ server_id: server.id, server: server.name, enabled: server.enabled, ...tool });
+    });
+  });
+  if (toolsBox) {
+    toolsBox.innerHTML = "";
+    if (!tools.length) {
+      toolsBox.innerHTML = '<p class="muted">还没有工具。</p>';
+    } else {
+      tools.forEach((tool) => {
+        const card = document.createElement("div");
+        card.className = "platform-card";
+        card.innerHTML = `<h4>${escapeHtml(tool.name)}</h4>
+          <p class="meta">${escapeHtml(tool.server)} · ${escapeHtml(tool.description || "")}</p>`;
+        if (tool.enabled) {
+          const row = document.createElement("div");
+          row.className = "row";
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ghost tiny";
+          btn.textContent = "试调用";
+          btn.addEventListener("click", async () => {
+            try {
+              const res = await postJSON("/api/platform/mcp/call", {
+                server_id: tool.server_id,
+                tool: tool.name,
+                arguments: {},
+              });
+              setPlatformNote("mcp-note", JSON.stringify(res.call?.result || res.call || res, null, 0), false);
+              await refreshPlatform();
+            } catch (err) {
+              setPlatformNote("mcp-note", err.message || String(err), true);
+            }
+          });
+          row.appendChild(btn);
+          card.appendChild(row);
+        }
+        toolsBox.appendChild(card);
+      });
+    }
+  }
+}
+
+async function addMcp() {
+  const name = (document.getElementById("mcp-name") || {}).value || "";
+  const endpoint = (document.getElementById("mcp-endpoint") || {}).value || "";
+  const transport = (document.getElementById("mcp-transport") || {}).value || "sse";
+  try {
+    await postJSON("/api/platform/mcp/add", { name, endpoint, transport });
+    setPlatformNote("mcp-note", "已登记。", false);
+    document.getElementById("mcp-name").value = "";
+    document.getElementById("mcp-endpoint").value = "";
+    await refreshPlatform();
+  } catch (err) {
+    setPlatformNote("mcp-note", err.message || String(err), true);
+  }
+}
+
+async function pingMcp() {
+  const server = (platformState?.mcp_servers || []).find((item) => item.id === "workspace_fs");
+  if (!server) {
+    setPlatformNote("mcp-note", "没有内置工作区 MCP。", true);
+    return;
+  }
+  try {
+    const res = await postJSON("/api/platform/mcp/call", {
+      server_id: server.id,
+      tool: "mcp_ping",
+      arguments: {},
+    });
+    setPlatformNote("mcp-note", "探测结果：" + JSON.stringify(res.call?.result || res.call), false);
+    await refreshPlatform();
+  } catch (err) {
+    setPlatformNote("mcp-note", err.message || String(err), true);
+  }
+}
+
+function paintSchedules(data) {
+  const box = document.getElementById("schedule-list");
+  if (!box) return;
+  box.innerHTML = "";
+  const items = data.schedules || [];
+  if (!items.length) {
+    box.innerHTML = '<p class="muted">还没有定时任务。</p>';
+    return;
+  }
+  items.forEach((item) => {
+    const card = document.createElement("div");
+    card.className = "platform-card";
+    card.innerHTML = `<h4>${escapeHtml(item.name)} <span class="chip ${item.enabled ? "is-live" : "is-off"}">${item.enabled ? "启用" : "暂停"}</span></h4>
+      <p class="meta">每 ${item.every_minutes} 分钟 · 下次 ${escapeHtml(item.next_run_label || "—")}</p>
+      <p class="hint">${escapeHtml(item.prompt)}</p>
+      <p class="meta">上次：${escapeHtml(item.last_status || "—")} ${escapeHtml(item.last_run_label || "")}</p>`;
+    const row = document.createElement("div");
+    row.className = "row";
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "ghost tiny";
+    toggle.textContent = item.enabled ? "暂停" : "启用";
+    toggle.addEventListener("click", async () => {
+      try {
+        await postJSON("/api/platform/schedules/toggle", { id: item.id, enabled: !item.enabled });
+        await refreshPlatform();
+      } catch (err) {
+        setPlatformNote("schedules-note", err.message || String(err), true);
+      }
+    });
+    const run = document.createElement("button");
+    run.type = "button";
+    run.className = "primary tiny";
+    run.textContent = "立即执行";
+    run.addEventListener("click", async () => {
+      try {
+        const res = await postJSON("/api/platform/schedules/run", { id: item.id });
+        setPlatformNote("schedules-note", "已触发：" + (res.result?.status || "ok"), false);
+        await refreshPlatform();
+      } catch (err) {
+        setPlatformNote("schedules-note", err.message || String(err), true);
+      }
+    });
+    row.appendChild(toggle);
+    row.appendChild(run);
+    card.appendChild(row);
+    box.appendChild(card);
+  });
+}
+
+async function addSchedule() {
+  const name = (document.getElementById("schedule-name") || {}).value || "";
+  const prompt = (document.getElementById("schedule-prompt") || {}).value || "";
+  const every = (document.getElementById("schedule-minutes") || {}).value || 60;
+  const agentId = (document.getElementById("schedule-agent") || {}).value || "executor";
+  try {
+    await postJSON("/api/platform/schedules", {
+      name,
+      prompt,
+      every_minutes: Number(every),
+      agent_id: agentId,
+    });
+    setPlatformNote("schedules-note", "已添加。", false);
+    document.getElementById("schedule-name").value = "";
+    document.getElementById("schedule-prompt").value = "";
+    await refreshPlatform();
+  } catch (err) {
+    setPlatformNote("schedules-note", err.message || String(err), true);
+  }
+}
+
+function paintUsers(data) {
+  const box = document.getElementById("user-list");
+  if (!box) return;
+  box.innerHTML = "";
+  (data.users || []).forEach((user) => {
+    const card = document.createElement("div");
+    card.className = "platform-card";
+    const current = data.current_user && data.current_user.id === user.id;
+    card.innerHTML = `<h4>${escapeHtml(user.name)} <span class="chip ${current ? "is-live" : "is-off"}">${current ? "当前" : user.role}</span></h4>
+      <p class="meta">角色 ${escapeHtml(user.role)} · ${escapeHtml(user.password_hint || "")}</p>`;
+    if (!current) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "primary tiny";
+      btn.textContent = "切换到此用户";
+      btn.addEventListener("click", async () => {
+        try {
+          await postJSON("/api/platform/users/switch", { id: user.id });
+          setPlatformNote("users-note", "已切换为 " + user.name, false);
+          await refreshPlatform();
+        } catch (err) {
+          setPlatformNote("users-note", err.message || String(err), true);
+        }
+      });
+      row.appendChild(btn);
+      card.appendChild(row);
+    }
+    box.appendChild(card);
+  });
+}
+
+function paintMonitor(data) {
+  const cards = document.getElementById("monitor-cards");
+  const audit = document.getElementById("audit-list");
+  if (!cards) return;
+  const m = data.monitor || {};
+  const store = data.store_stats || {};
+  const entries = [
+    ["智能体启用", `${m.agents_enabled || 0}/${m.agents_total || 0}`],
+    ["技能启用", `${m.skills_enabled || 0}/${m.skills_total || 0}`],
+    ["MCP 已连接", `${m.mcp_connected || 0}/${m.mcp_total || 0}`],
+    ["定时启用", `${m.schedules_enabled || 0}/${m.schedules_total || 0}`],
+    ["任务总数", String(m.tasks_total || 0)],
+    ["进行中", String(m.tasks_inflight || 0)],
+    ["事件增量写入", String(store.event_write_count || 0)],
+    ["整表删除次数", String(store.event_delete_all_count || 0)],
+  ];
+  cards.innerHTML = "";
+  entries.forEach(([label, value]) => {
+    const el = document.createElement("div");
+    el.className = "monitor-card";
+    el.innerHTML = `<span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong>`;
+    cards.appendChild(el);
+  });
+  if (audit) {
+    audit.innerHTML = "";
+    const items = data.audit || [];
+    if (!items.length) {
+      audit.innerHTML = '<p class="muted">还没有审计记录。</p>';
+    } else {
+      items.forEach((item) => {
+        const el = document.createElement("div");
+        el.className = "audit-item";
+        el.innerHTML = `<div class="when">${escapeHtml(item.at || "")} · ${escapeHtml(item.user_name || item.user_id || "")}</div>
+          <div><strong>${escapeHtml(item.action || "")}</strong> — ${escapeHtml(item.detail || "")}</div>`;
+        audit.appendChild(el);
+      });
+    }
+  }
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}

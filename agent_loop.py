@@ -207,6 +207,8 @@ class Task:
         self.workspace_name = workspace_name
         self._offer_blob: bytes | None = None
         self._offer_extra: dict[str, bytes] = {}
+        self.agent_id = "executor"
+        self.platform = None
         try:
             self.workspace_path = str(self.workspace)
         except Exception:
@@ -279,6 +281,8 @@ class Task:
         task.workspace_path = str(record.get("workspace_path") or "")
         task._offer_blob = None
         task._offer_extra = {}
+        task.agent_id = str(record.get("agent_id") or "executor")
+        task.platform = None
         return task
 
     @property
@@ -362,6 +366,7 @@ class Task:
                 "workspace_name": self.workspace_name,
                 "allowlist": self.allowlist,
                 "model_timeout": self.model_timeout,
+                "agent_id": getattr(self, "agent_id", "executor") or "executor",
             }
 
     def to_public(self) -> dict:
@@ -390,6 +395,7 @@ class Task:
                 "workspace_name": self.workspace_name,
                 "workspace_path": self.workspace_path,
                 "history_error": self.history_error,
+                "agent_id": getattr(self, "agent_id", "executor") or "executor",
             }
         fallback = self.workspace
         files = []
@@ -523,6 +529,44 @@ def resolve_model(name: str, allowed: tuple[str, ...] | None = None) -> str:
     return chosen
 
 
+def _apply_platform_prompt(task: Task) -> None:
+    """把已启用的技能和当前智能体说明追加进系统提示，不改原有工具循环。"""
+    hub = getattr(task, "platform", None)
+    if hub is None:
+        return
+    chunks = []
+    agent_id = getattr(task, "agent_id", "") or "executor"
+    try:
+        agents = {a["id"]: a for a in hub._list_agents()}
+    except Exception:
+        return
+    current = agents.get(agent_id)
+    if current and current.get("system_hint"):
+        chunks.append(f"当前智能体：{current.get('name') or agent_id}。{current['system_hint']}")
+    try:
+        for text in hub.enabled_skill_instructions():
+            if text:
+                chunks.append(text)
+        catalog = hub.mcp_tool_catalog()
+    except Exception:
+        catalog = []
+    if catalog:
+        names = ", ".join(f"{item['server']}:{item['name']}" for item in catalog[:12])
+        chunks.append(
+            f"已接入的 MCP 工具（可在平台页试用）：{names}。真正读写文件仍用本助手自带工具，并遵守确认规则。"
+        )
+    if not chunks:
+        return
+    extra = "\n".join(chunks)
+    with task.lock:
+        if task.messages and task.messages[0].get("role") == "system":
+            base = str(task.messages[0].get("content") or "")
+            marker = "【工作平台】"
+            if marker in base:
+                base = base.split(marker)[0].rstrip()
+            task.messages[0]["content"] = f"{base}\n\n{marker}\n{extra}"
+
+
 def run_task(task: Task, confirm_timeout: float = 600, client: OpenAI | None = None) -> None:
     try:
         with task.lock:
@@ -559,6 +603,7 @@ def run_task(task: Task, confirm_timeout: float = 600, client: OpenAI | None = N
 def _run(task: Task, confirm_timeout: float, client: OpenAI | None) -> None:
     if _halt_if_cancelled(task):
         return
+    _apply_platform_prompt(task)
     task.turns += 1
     task.set_phase("planning")
     with task.lock:
