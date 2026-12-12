@@ -22,6 +22,7 @@ hiddenimports = [
     "task_store",
     "tool_registry",
     "models_config",
+    "platform_hub",
     "docx",
     "docx.oxml",
     "docx.oxml.ns",

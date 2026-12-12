@@ -165,15 +165,15 @@
     </div>
 
     <div id="view-agents" class="platform-view" hidden>
-      <h2>多 Agent 协作</h2>
-      <p class="lead">四个内置智能体可开关。任务可指定执行官；页面上也能做一次交接，过程里会留下记录。</p>
+      <h2>多 Agent</h2>
+      <p class="lead">四个智能体可以开关，也可以手动交接。交接会留下记录。</p>
       <div id="agent-list" class="stack"></div>
       <h3>手动交接</h3>
       <div class="form-grid">
         <label>任务 ID（可从任务记录点开后复制）<input id="handoff-task" spellcheck="false"></label>
         <label>从<select id="handoff-from"></select></label>
         <label>到<select id="handoff-to"></select></label>
-        <label>原因<input id="handoff-reason" placeholder="例如：材料读完了，交给撰写"></label>
+        <label>原因<input id="handoff-reason"></label>
       </div>
       <div class="row">
         <button type="button" class="primary" id="handoff-run">执行交接</button>
@@ -184,15 +184,15 @@
     </div>
 
     <div id="view-skills" class="platform-view" hidden>
-      <h2>Skill 技能系统</h2>
-      <p class="lead">打开的技能会在下一轮任务里写进系统提示，相当于给助手加说明书。参考常见 Agent 产品的 Skill / 插件包。</p>
+      <h2>技能</h2>
+      <p class="lead">打开的技能会带到下一轮任务里。</p>
       <div id="skill-list" class="stack"></div>
       <p class="hint" id="skills-note" hidden></p>
     </div>
 
     <div id="view-mcp" class="platform-view" hidden>
-      <h2>MCP 工具生态</h2>
-      <p class="lead">可接入 MCP 风格的工具服务。下面两个是内置演示通道；也可以登记一个地址做探测。</p>
+      <h2>MCP</h2>
+      <p class="lead">下面两个是内置通道，可以试着调用。也可以登记一个地址，做一次探测。</p>
       <div id="mcp-list" class="stack"></div>
       <h3>登记 MCP 服务</h3>
       <div class="form-grid">
@@ -210,8 +210,8 @@
     </div>
 
     <div id="view-schedules" class="platform-view" hidden>
-      <h2>定时任务与自动化</h2>
-      <p class="lead">按间隔登记要做的事。到点会写入审计；本机有密钥时可再接到真实任务。</p>
+      <h2>定时任务</h2>
+      <p class="lead">按间隔登记要做的事。本机有密钥时，到点或点「立即执行」会开一条任务。</p>
       <div id="schedule-list" class="stack"></div>
       <h3>新建定时</h3>
       <div class="form-grid">
@@ -227,15 +227,15 @@
     </div>
 
     <div id="view-users" class="platform-view" hidden>
-      <h2>多用户与权限</h2>
-      <p class="lead">本地演示三个角色：管理员、经办人、只读访客。切换后，发起任务和确认写入会按权限拦住。</p>
+      <h2>用户权限</h2>
+      <p class="lead">可以切换管理员、经办人和只读访客。只读访客不能发起任务，也不能确认写入。</p>
       <div id="user-list" class="stack"></div>
       <p class="hint" id="users-note" hidden></p>
     </div>
 
     <div id="view-monitor" class="platform-view" hidden>
-      <h2>操作审计和运行监控</h2>
-      <p class="lead">平台操作会记进审计。下面是当前开关与任务状态汇总。</p>
+      <h2>运行监控</h2>
+      <p class="lead">这里能看到最近的操作记录，以及当前的开关和任务状态。</p>
       <div id="monitor-cards" class="monitor-grid"></div>
       <h3>最近审计</h3>
       <div id="audit-list" class="stack"></div>
