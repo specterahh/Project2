@@ -18,6 +18,7 @@ import task_store
 import tools
 import workspace_config
 import platform_hub
+import knowledge_base
 from agent_loop import (
     DEFAULT_BASE_URL,
     ConfigError,
@@ -59,7 +60,7 @@ def create_app(
     )
     app.json.ensure_ascii = False
     app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
-    app.config["MAX_CONTENT_LENGTH"] = 1_000_000
+    app.config["MAX_CONTENT_LENGTH"] = 8_000_000
     app.config["CONFIRM_TIMEOUT"] = float(os.environ.get("CONFIRM_TIMEOUT", "600"))
     app.config["MODEL_TIMEOUT"] = float(os.environ.get("MODEL_TIMEOUT", "90"))
 
@@ -132,6 +133,23 @@ def create_app(
     hub.open()
     app.config["PLATFORM"] = hub
 
+    kb_path = None
+    if store_path is not None:
+        kb_path = Path(store_path).with_name(knowledge_base.KB_DB)
+    elif settings_path is not None:
+        kb_path = Path(settings_path).with_name(knowledge_base.KB_DB)
+    elif workspace is None:
+        kb_path = install / knowledge_base.KB_DB
+    kb = knowledge_base.KnowledgeBase(
+        path=kb_path,
+        files_dir=(kb_path.parent / knowledge_base.KB_FILES) if kb_path is not None else None,
+    )
+    kb.open()
+    app.config["KNOWLEDGE"] = kb
+    for loaded in app.config["TASKS"].values():
+        loaded.platform = hub
+        loaded.knowledge = kb
+
     def _due_job(item):
         # 本机 .env 里有密钥时，到点或点「立即执行」就按这条定时任务真正开跑。
         # 密钥只从环境变量读，不写进定时任务记录，也不进仓库。
@@ -169,6 +187,7 @@ def create_app(
         )
         task.agent_id = agent_id
         task.platform = hub
+        task.knowledge = app.config["KNOWLEDGE"]
         task.inflight = True
         with app.config["TASK_LOCK"]:
             app.config["TASKS"][task.id] = task
@@ -384,6 +403,7 @@ def create_app(
         )
         task.agent_id = agent_id
         task.platform = hub
+        task.knowledge = app.config["KNOWLEDGE"]
         task.inflight = True
         with app.config["TASK_LOCK"]:
             app.config["TASKS"][task.id] = task
@@ -690,6 +710,122 @@ def create_app(
         payload = hub.public()
         payload["current_user"] = user
         return jsonify(payload)
+
+
+
+
+    @app.get("/api/knowledge")
+    def knowledge_home():
+        kb = app.config["KNOWLEDGE"]
+        try:
+            kb.sync_workspace_docs(app.config["WORKSPACE_STATE"].get())
+        except Exception:
+            pass
+        data = kb.public()
+        return jsonify(data)
+
+    @app.post("/api/knowledge/upload")
+    def knowledge_upload():
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能加入知识库。", code="forbidden"), 403
+        kb = app.config["KNOWLEDGE"]
+        uploaded = request.files.get("file")
+        if uploaded is None or not uploaded.filename:
+            return jsonify(ok=False, error="先选择要加入的文档。"), 400
+        data = uploaded.read()
+        name = str(request.form.get("name") or "").strip()
+        try:
+            doc = kb.add_bytes(uploaded.filename, data, display_name=name)
+            hub.audit("knowledge.add", f"{doc['name']} / {doc['filename']}")
+        except knowledge_base.KnowledgeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = kb.public()
+        payload["document"] = doc
+        return jsonify(payload)
+
+    @app.post("/api/knowledge/from_workspace")
+    def knowledge_from_workspace():
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能加入知识库。", code="forbidden"), 403
+        kb = app.config["KNOWLEDGE"]
+        body = request.get_json(silent=True) or {}
+        rel = str(body.get("path") or "").strip()
+        name = str(body.get("name") or "").strip()
+        try:
+            doc = kb.add_from_workspace(app.config["WORKSPACE_STATE"].get(), rel, display_name=name)
+            hub.audit("knowledge.add_workspace", f"{doc['name']} / {doc['workspace_rel']}")
+        except knowledge_base.KnowledgeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = kb.public()
+        payload["document"] = doc
+        return jsonify(payload)
+
+    @app.post("/api/knowledge/replace")
+    def knowledge_replace():
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能更新知识库。", code="forbidden"), 403
+        kb = app.config["KNOWLEDGE"]
+        doc_id = str(request.form.get("id") or "").strip()
+        uploaded = request.files.get("file")
+        if not doc_id:
+            return jsonify(ok=False, error="缺少文档 id。"), 400
+        if uploaded is None or not uploaded.filename:
+            return jsonify(ok=False, error="先选择用来替换的文档。"), 400
+        try:
+            doc = kb.replace_bytes(doc_id, uploaded.read(), filename=uploaded.filename)
+            # if it was workspace-sourced, keep source as upload after explicit replace
+            hub.audit("knowledge.replace", f"{doc['name']} / {doc['filename']}")
+        except knowledge_base.KnowledgeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        payload = kb.public()
+        payload["document"] = doc
+        return jsonify(payload)
+
+    @app.post("/api/knowledge/delete")
+    def knowledge_delete():
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能删除知识库文档。", code="forbidden"), 403
+        kb = app.config["KNOWLEDGE"]
+        body = request.get_json(silent=True) or {}
+        doc_id = str(body.get("id") or "").strip()
+        try:
+            doc = kb.get(doc_id)
+            kb.delete(doc_id)
+            hub.audit("knowledge.delete", (doc or {}).get("name") or doc_id)
+        except knowledge_base.KnowledgeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        return jsonify(kb.public())
+
+    @app.post("/api/knowledge/sync")
+    def knowledge_sync():
+        kb = app.config["KNOWLEDGE"]
+        changed = kb.sync_workspace_docs(app.config["WORKSPACE_STATE"].get())
+        payload = kb.public()
+        payload["changed"] = changed
+        return jsonify(payload)
+
+    @app.post("/api/knowledge/search")
+    def knowledge_search():
+        kb = app.config["KNOWLEDGE"]
+        try:
+            kb.sync_workspace_docs(app.config["WORKSPACE_STATE"].get())
+        except Exception:
+            pass
+        body = request.get_json(silent=True) or {}
+        query = str(body.get("query") or "").strip()
+        try:
+            hits = kb.search(query)
+        except knowledge_base.KnowledgeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        return jsonify(
+            ok=True,
+            hits=hits,
+            message=kb.format_search_result(hits),
+        )
 
 
     return app

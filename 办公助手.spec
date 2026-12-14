@@ -23,6 +23,7 @@ hiddenimports = [
     "tool_registry",
     "models_config",
     "platform_hub",
+    "knowledge_base",
     "docx",
     "docx.oxml",
     "docx.oxml.ns",

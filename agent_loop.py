@@ -44,8 +44,10 @@ SYSTEM_PROMPT = """你是办公助手。用户交来一件工作，你把它做�
    工作区文件夹由用户在页面上设定。你只写相对路径，不要尝试修改工作区位置。系统会先请用户确认，确认前不要说文件已经保存。
 5. 写完后用两三句话说明写了什么、文件叫什么。说明里不要重复贴出全文。
 
+6. 涉及制度、材料、规定或用户说「按知识库」时，先调用 search_knowledge 检索。有结果就依据片段作答，并写明文档名，引用原句或原片段。没有结果时必须明确写「未找到相关资料」，不要编造文档名或引用。
+
 限制：
-- 不要编造引用、数字和文件内容。读不到就说读不到。
+- 不要编造引用、数字和文件内容。读不到就说读不到。知识库没有依据时写「未找到相关资料」。
 - 不要让用户替你执行命令。
 
 如果接口不能使用函数调用，每次只输出一个 JSON 对象，不要加别的字：
@@ -54,7 +56,7 @@ SYSTEM_PROMPT = """你是办公助手。用户交来一件工作，你把它做�
 {"final":"给用户的说明"}
 """
 
-KNOWN_TOOLS = {"set_plan", "list_files", "read_file", "fetch_url", "write_file"}
+KNOWN_TOOLS = {"set_plan", "list_files", "read_file", "fetch_url", "write_file", "search_knowledge"}
 
 TOOL_SPECS = [
     {
@@ -109,6 +111,20 @@ TOOL_SPECS = [
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_knowledge",
+            "description": "在知识库里检索与问题相关的文档片段。回答依据制度或已入库材料前先调用。返回文档名和引用片段；没有结果时会写明未找到相关资料。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "要检索的问题或关键词"}
+                },
+                "required": ["query"],
             },
         },
     },
@@ -209,6 +225,7 @@ class Task:
         self._offer_extra: dict[str, bytes] = {}
         self.agent_id = "executor"
         self.platform = None
+        self.knowledge = None
         try:
             self.workspace_path = str(self.workspace)
         except Exception:
@@ -283,6 +300,7 @@ class Task:
         task._offer_extra = {}
         task.agent_id = str(record.get("agent_id") or "executor")
         task.platform = None
+        task.knowledge = None
         return task
 
     @property
@@ -555,6 +573,18 @@ def _apply_platform_prompt(task: Task) -> None:
         chunks.append(
             f"已接入的 MCP 工具（可在平台页试用）：{names}。真正读写文件仍用本助手自带工具，并遵守确认规则。"
         )
+    kb = getattr(task, "knowledge", None)
+    if kb is not None:
+        try:
+            count = len([d for d in kb.public().get("documents", []) if d.get("status") == "ready"])
+        except Exception:
+            count = 0
+        if count:
+            chunks.append(
+                f"知识库里现有 {count} 份可用文档。涉及这些材料时先 search_knowledge；有片段就标注文档名并引用，没有就写未找到相关资料。"
+            )
+        else:
+            chunks.append("知识库目前没有可用文档。若用户问知识库内容，说明还没有资料。")
     if not chunks:
         return
     extra = "\n".join(chunks)
@@ -839,6 +869,36 @@ def _tool_fetch(task: Task, args: dict, _confirm_timeout: float) -> str:
     event["summary"] = f"已打开 {url}"
     return body
 
+
+
+def _tool_search_knowledge(task: Task, args: dict, _confirm_timeout: float) -> str:
+    kb = getattr(task, "knowledge", None)
+    if kb is None:
+        return "当前没有挂上知识库。"
+    query = str(args.get("query") or "").strip()
+    try:
+        workspace = None
+        try:
+            workspace = task.workspace
+        except Exception:
+            workspace = None
+        if workspace is not None:
+            try:
+                kb.sync_workspace_docs(workspace)
+            except Exception:
+                pass
+        hits = kb.search(query)
+    except Exception as exc:
+        return f"知识库检索失败：{exc}"
+    summary = kb.format_search_result(hits)
+    # add_event 自己会拿 task.lock，这里不能外套一层普通 Lock，否则会死锁。
+    task.add_event(
+        "knowledge",
+        summary=f"检索「{query}」→ {len(hits)} 条" if hits else f"检索「{query}」→ 未找到相关资料",
+        query=query,
+        hits=hits[:6],
+    )
+    return summary
 
 def _tool_write(task: Task, args: dict, confirm_timeout: float) -> str:
     return _write(task, args, confirm_timeout)
@@ -1456,6 +1516,7 @@ def _install_tools() -> None:
         "list_files": (_tool_list, True),
         "read_file": (_tool_read, True),
         "fetch_url": (_tool_fetch, True),
+        "search_knowledge": (_tool_search_knowledge, True),
         "write_file": (_tool_write, False),
     }
     for spec in TOOL_SPECS:

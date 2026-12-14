@@ -665,6 +665,7 @@ function paintTimeline(events) {
 }
 
 function eventTitle(event) {
+  if (event.kind === "knowledge") return event.summary || "知识库检索";
   if (event.kind === "user") return "任务";
   if (event.kind === "assistant") return "说明";
   if (event.kind === "note") return (event.summary || "").includes("取消") ? "取消" : "记录";
@@ -1132,6 +1133,16 @@ function bindPlatformNav() {
   if (scheduleAdd) scheduleAdd.addEventListener("click", addSchedule);
   const monitorRefresh = document.getElementById("monitor-refresh");
   if (monitorRefresh) monitorRefresh.addEventListener("click", refreshPlatform);
+  const kbUpload = document.getElementById("knowledge-upload");
+  if (kbUpload) kbUpload.addEventListener("click", uploadKnowledge);
+  const kbFromWs = document.getElementById("knowledge-from-ws");
+  if (kbFromWs) kbFromWs.addEventListener("click", addKnowledgeFromWorkspace);
+  const kbSync = document.getElementById("knowledge-sync");
+  if (kbSync) kbSync.addEventListener("click", syncKnowledge);
+  const kbSearch = document.getElementById("knowledge-search");
+  if (kbSearch) kbSearch.addEventListener("click", searchKnowledge);
+  const kbReplace = document.getElementById("knowledge-replace-file");
+  if (kbReplace) kbReplace.addEventListener("change", replaceKnowledgeSelected);
 }
 
 function switchView(name) {
@@ -1141,7 +1152,7 @@ function switchView(name) {
   });
   const taskView = document.getElementById("view-task");
   if (taskView) taskView.hidden = currentView !== "task";
-  ["agents", "skills", "mcp", "schedules", "users", "monitor"].forEach((key) => {
+  ["agents", "knowledge", "skills", "mcp", "schedules", "users", "monitor"].forEach((key) => {
     const el = document.getElementById("view-" + key);
     if (el) el.hidden = currentView !== key;
   });
@@ -1178,6 +1189,7 @@ async function refreshPlatform() {
     paintSchedules(data);
     paintUsers(data);
     paintMonitor(data);
+    await refreshKnowledge();
   } catch (err) {
     setPlatformNote("agents-note", err.message || String(err), true);
   }
@@ -1551,6 +1563,166 @@ function paintMonitor(data) {
         audit.appendChild(el);
       });
     }
+  }
+}
+
+
+function paintKnowledge(data) {
+  const box = document.getElementById("knowledge-list");
+  if (!box) return;
+  box.innerHTML = "";
+  const docs = (data && data.documents) || [];
+  if (!docs.length) {
+    box.innerHTML = '<p class="muted">还没有文档。上传后，提问时会先检索再回答。</p>';
+    return;
+  }
+  docs.forEach((doc) => {
+    const card = document.createElement("div");
+    card.className = "platform-card";
+    const status = doc.status === "ready" ? "可用" : doc.status === "missing" ? "工作区文件缺失" : (doc.status || "");
+    const chip = doc.status === "ready" ? "is-live" : "is-off";
+    const sourceLine = doc.source === "workspace"
+      ? ("来源：工作区 " + escapeHtml(doc.workspace_rel || ""))
+      : "来源：上传副本";
+    card.innerHTML = "<h4>" + escapeHtml(doc.name) + ' <span class="chip ' + chip + '">' + escapeHtml(status) + "</span></h4>" +
+      '<p class="meta">' + escapeHtml(doc.filename) + " · " + escapeHtml(doc.suffix) + " · " + formatSize(doc.size || 0) + " · " + (doc.chunk_count || 0) + " 段</p>" +
+      '<p class="meta">' + sourceLine + " · 更新 " + escapeHtml(doc.updated_at || "") + "</p>" +
+      '<p class="hint">' + escapeHtml(doc.note || "") + "</p>";
+    const row = document.createElement("div");
+    row.className = "row";
+    const replaceBtn = document.createElement("button");
+    replaceBtn.type = "button";
+    replaceBtn.className = "ghost tiny";
+    replaceBtn.textContent = "替换更新";
+    replaceBtn.addEventListener("click", () => {
+      const idInput = document.getElementById("knowledge-replace-id");
+      const fileInput = document.getElementById("knowledge-replace-file");
+      if (idInput) idInput.value = doc.id;
+      if (fileInput) fileInput.click();
+    });
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "ghost tiny";
+    delBtn.textContent = "删除";
+    delBtn.addEventListener("click", async () => {
+      if (!window.confirm("从知识库删掉「" + doc.name + "」？")) return;
+      try {
+        await postJSON("/api/knowledge/delete", { id: doc.id });
+        setPlatformNote("knowledge-note", "已删除。", false);
+        await refreshKnowledge();
+      } catch (err) {
+        setPlatformNote("knowledge-note", err.message || String(err), true);
+      }
+    });
+    row.appendChild(replaceBtn);
+    row.appendChild(delBtn);
+    card.appendChild(row);
+    box.appendChild(card);
+  });
+}
+
+async function uploadKnowledge() {
+  const fileInput = document.getElementById("knowledge-file");
+  const nameInput = document.getElementById("knowledge-name");
+  if (!fileInput || !fileInput.files || !fileInput.files[0]) {
+    setPlatformNote("knowledge-note", "先选择要加入的文档。", true);
+    return;
+  }
+  const body = new FormData();
+  body.append("file", fileInput.files[0]);
+  if (nameInput && nameInput.value.trim()) body.append("name", nameInput.value.trim());
+  try {
+    const res = await fetch("/api/knowledge/upload", { method: "POST", body });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) throw new Error(data.error || "上传失败");
+    setPlatformNote("knowledge-note", "已加入知识库。", false);
+    fileInput.value = "";
+    if (nameInput) nameInput.value = "";
+    paintKnowledge(data);
+  } catch (err) {
+    setPlatformNote("knowledge-note", err.message || String(err), true);
+  }
+}
+
+async function addKnowledgeFromWorkspace() {
+  const pathInput = document.getElementById("knowledge-ws-path");
+  const nameInput = document.getElementById("knowledge-ws-name");
+  const rel = ((pathInput && pathInput.value) || "").trim();
+  if (!rel) {
+    setPlatformNote("knowledge-note", "先填写工作区里的相对路径。", true);
+    return;
+  }
+  try {
+    await postJSON("/api/knowledge/from_workspace", {
+      path: rel,
+      name: ((nameInput && nameInput.value) || "").trim(),
+    });
+    setPlatformNote("knowledge-note", "已从工作区加入。工作区文件改了或删了，点同步或下次检索时会跟着更新。", false);
+    if (pathInput) pathInput.value = "";
+    if (nameInput) nameInput.value = "";
+    await refreshKnowledge();
+  } catch (err) {
+    setPlatformNote("knowledge-note", err.message || String(err), true);
+  }
+}
+
+async function syncKnowledge() {
+  try {
+    const data = await postJSON("/api/knowledge/sync", {});
+    const n = (data.changed || []).length;
+    setPlatformNote("knowledge-note", n ? ("已同步 " + n + " 份。") : "没有需要同步的变化。", false);
+    paintKnowledge(data);
+  } catch (err) {
+    setPlatformNote("knowledge-note", err.message || String(err), true);
+  }
+}
+
+async function searchKnowledge() {
+  const q = document.getElementById("knowledge-query");
+  const box = document.getElementById("knowledge-search-result");
+  const query = ((q && q.value) || "").trim();
+  if (!query) {
+    setPlatformNote("knowledge-note", "先写要检索的内容。", true);
+    return;
+  }
+  try {
+    const data = await postJSON("/api/knowledge/search", { query });
+    if (box) {
+      box.hidden = false;
+      box.textContent = data.message || JSON.stringify(data.hits || [], null, 2);
+    }
+    setPlatformNote("knowledge-note", data.hits && data.hits.length ? ("找到 " + data.hits.length + " 条。") : "未找到相关资料。", false);
+  } catch (err) {
+    setPlatformNote("knowledge-note", err.message || String(err), true);
+  }
+}
+
+async function replaceKnowledgeSelected() {
+  const idInput = document.getElementById("knowledge-replace-id");
+  const fileInput = document.getElementById("knowledge-replace-file");
+  if (!idInput || !fileInput || !fileInput.files || !fileInput.files[0]) return;
+  const body = new FormData();
+  body.append("id", idInput.value);
+  body.append("file", fileInput.files[0]);
+  try {
+    const res = await fetch("/api/knowledge/replace", { method: "POST", body });
+    const data = await res.json();
+    if (!res.ok || data.ok === false) throw new Error(data.error || "替换失败");
+    setPlatformNote("knowledge-note", "已替换并更新索引。", false);
+    fileInput.value = "";
+    idInput.value = "";
+    paintKnowledge(data);
+  } catch (err) {
+    setPlatformNote("knowledge-note", err.message || String(err), true);
+  }
+}
+
+async function refreshKnowledge() {
+  try {
+    const data = await getJSON("/api/knowledge");
+    paintKnowledge(data);
+  } catch (err) {
+    setPlatformNote("knowledge-note", err.message || String(err), true);
   }
 }
 

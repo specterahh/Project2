@@ -28,3 +28,9 @@ platform_hub.sqlite
 platform_hub.sqlite-journal
 platform_hub.sqlite-wal
 platform_hub.sqlite-shm
+
+knowledge_base.sqlite
+knowledge_base.sqlite-journal
+knowledge_base.sqlite-wal
+knowledge_base.sqlite-shm
+knowledge_files/

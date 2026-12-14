@@ -14,6 +14,7 @@
   <nav class="top-nav" id="top-nav" aria-label="主视图">
     <button type="button" class="nav-tab is-on" data-view="task">当前任务</button>
     <button type="button" class="nav-tab" data-view="agents">多 Agent</button>
+    <button type="button" class="nav-tab" data-view="knowledge">知识库</button>
     <button type="button" class="nav-tab" data-view="skills">技能</button>
     <button type="button" class="nav-tab" data-view="mcp">MCP</button>
     <button type="button" class="nav-tab" data-view="schedules">定时任务</button>
@@ -181,6 +182,40 @@
       <p class="hint" id="agents-note" hidden></p>
       <h3>最近交接</h3>
       <div id="handoff-list" class="stack"></div>
+    </div>
+
+    <div id="view-knowledge" class="platform-view" hidden>
+      <h2>知识库</h2>
+      <p class="lead">把 Word、PDF、Excel 或 Markdown 加进来。提问时先检索，回答里会写文档名和引用片段；找不到就说明未找到相关资料。</p>
+      <div id="knowledge-list" class="stack"></div>
+      <h3>上传文档</h3>
+      <div class="form-grid">
+        <label>显示名称（可空）<input id="knowledge-name" maxlength="80"></label>
+        <label>选择文件<input id="knowledge-file" type="file" accept=".docx,.pdf,.xlsx,.md,.markdown,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/markdown,text/plain"></label>
+      </div>
+      <div class="row">
+        <button type="button" class="primary" id="knowledge-upload">加入知识库</button>
+      </div>
+      <h3>从当前工作区加入</h3>
+      <div class="form-grid">
+        <label>工作区相对路径<input id="knowledge-ws-path" spellcheck="false" placeholder="例如 规章.md"></label>
+        <label>显示名称（可空）<input id="knowledge-ws-name" maxlength="80"></label>
+      </div>
+      <div class="row">
+        <button type="button" class="primary" id="knowledge-from-ws">从工作区加入</button>
+        <button type="button" class="ghost" id="knowledge-sync">同步工作区文档</button>
+      </div>
+      <h3>试检索</h3>
+      <div class="form-grid">
+        <label>问题或关键词<input id="knowledge-query"></label>
+      </div>
+      <div class="row">
+        <button type="button" class="ghost" id="knowledge-search">检索</button>
+      </div>
+      <pre id="knowledge-search-result" class="kb-result" hidden></pre>
+      <p class="hint" id="knowledge-note" hidden></p>
+      <input id="knowledge-replace-file" type="file" hidden accept=".docx,.pdf,.xlsx,.md,.markdown,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/markdown,text/plain">
+      <input id="knowledge-replace-id" type="hidden">
     </div>
 
     <div id="view-skills" class="platform-view" hidden>

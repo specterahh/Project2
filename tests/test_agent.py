@@ -1821,11 +1821,11 @@ class AutonomyTests(AgentCase):
 
         self.assertEqual(
             agent_loop.registry.names(),
-            {"set_plan", "list_files", "read_file", "fetch_url", "write_file"},
+            {"set_plan", "list_files", "read_file", "fetch_url", "search_knowledge", "write_file"},
         )
         specs = agent_loop.registry.openai_tools()
         self.assertEqual([item["function"]["name"] for item in specs], [
-            "set_plan", "list_files", "read_file", "fetch_url", "write_file",
+            "set_plan", "list_files", "read_file", "fetch_url", "search_knowledge", "write_file",
         ])
 
     def test_long_plan_keeps_eight_steps(self):

@@ -289,7 +289,7 @@ class PlatformApiTests(unittest.TestCase):
 
     def test_index_exposes_platform_nav(self):
         page = self.client.get("/").get_data(as_text=True)
-        for label in ("多 Agent", "技能", "MCP", "定时任务", "用户权限", "运行监控"):
+        for label in ("多 Agent", "知识库", "技能", "MCP", "定时任务", "用户权限", "运行监控"):
             self.assertIn(label, page)
 
 
