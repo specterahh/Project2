@@ -75,6 +75,39 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
+# 这些二字词在办公材料里到处都有，单靠它们对上，不算找到了相关资料。
+_WEAK_BIGRAMS = {
+    "公司", "员工", "工作", "我们", "可以", "需要", "什么", "怎么", "如何",
+    "是否", "请问", "要求", "不要", "文件", "一下", "这个", "那个", "以及",
+    "或者", "没有", "不是", "进行", "相关", "资料", "文档", "知识", "识库",
+    "回答", "原文", "引用", "写明", "名称", "问题", "内容", "一个", "一些",
+}
+
+
+def _bigrams(text: str) -> set[str]:
+    text = (text or "").lower()
+    out: set[str] = set()
+    for word in re.findall(r"[a-z0-9_]+", text):
+        if len(word) >= 2:
+            out.add(word)
+    chars = re.findall(r"[一-鿿]", text)
+    for i in range(len(chars) - 1):
+        out.add(chars[i] + chars[i + 1])
+    return out
+
+
+def _looks_related(query: str, text: str) -> bool:
+    """只对上单个常用字，或者只对上「公司」这类泛词时，不算相关。"""
+    q = _bigrams(query)
+    if not q:
+        chars = set(re.findall(r"[一-鿿]", (query or "").lower()))
+        return bool(chars & set(re.findall(r"[一-鿿]", (text or "").lower())))
+    matched = q & _bigrams(text)
+    if not matched:
+        return False
+    return bool(matched - _WEAK_BIGRAMS)
+
+
 def _chunk_text(text: str) -> list[str]:
     raw = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not raw:
@@ -552,6 +585,8 @@ class KnowledgeBase:
         for doc, ordinal, text in pairs:
             c_tokens = _tokenize(text)
             if not c_tokens:
+                continue
+            if not _looks_related(query, text):
                 continue
             c_set = set(c_tokens)
             overlap = q_set & c_set

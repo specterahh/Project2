@@ -79,6 +79,19 @@ class KnowledgeBaseUnitTests(unittest.TestCase):
         msg = self.kb.format_search_result(hits)
         self.assertIn("未找到相关资料", msg)
 
+    def test_search_ignores_weak_overlap(self):
+        self.kb.add_bytes(
+            "信息安全须知.md",
+            _md_bytes("公司邮箱密码每九十天更换一次。员工离开工位时必须锁屏。"),
+            display_name="信息安全须知",
+        )
+        # 只对上「公司」这种泛词，或者只对上单个常用字，不算找到资料。
+        self.assertEqual(self.kb.search("公司年会抽奖奖品清单"), [])
+        self.assertEqual(self.kb.search("公司火星基地的供电方案是什么"), [])
+        hits = self.kb.search("邮箱密码多久更换一次")
+        self.assertTrue(hits)
+        self.assertEqual(hits[0]["doc_name"], "信息安全须知")
+
     def test_replace_and_delete(self):
         doc = self.kb.add_bytes("说明.md", _md_bytes("第一版：只讲报销。"), display_name="说明")
         updated = self.kb.replace_bytes(doc["id"], _md_bytes("第二版：报销和差旅都讲。"), filename="说明.md")
