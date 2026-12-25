@@ -34,3 +34,8 @@ knowledge_base.sqlite-journal
 knowledge_base.sqlite-wal
 knowledge_base.sqlite-shm
 knowledge_files/
+
+meeting_workflow.sqlite
+meeting_workflow.sqlite-journal
+meeting_workflow.sqlite-wal
+meeting_workflow.sqlite-shm

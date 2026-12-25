@@ -66,6 +66,7 @@ function saveSettings() {
 async function boot() {
   loadSettings();
   bindPlatformNav();
+  bindWorkflowUi();
   try {
     const config = await getJSON("/api/config");
     if (!baseInput.value.trim()) baseInput.value = config.base_url;
@@ -1152,11 +1153,12 @@ function switchView(name) {
   });
   const taskView = document.getElementById("view-task");
   if (taskView) taskView.hidden = currentView !== "task";
-  ["agents", "knowledge", "skills", "mcp", "schedules", "users", "monitor"].forEach((key) => {
+  ["workflow", "agents", "knowledge", "skills", "mcp", "schedules", "users", "monitor"].forEach((key) => {
     const el = document.getElementById("view-" + key);
     if (el) el.hidden = currentView !== key;
   });
-  if (currentView !== "task") refreshPlatform();
+  if (currentView === "workflow") refreshWorkflowView();
+  else if (currentView !== "task") refreshPlatform();
 }
 
 function paintCurrentUser(user) {
@@ -1732,4 +1734,352 @@ function escapeHtml(value) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+/* --- meeting workflow UI --- */
+let workflowState = null;
+let workflowSelected = [];
+let workflowTimer = null;
+let workflowMeta = null;
+
+function bindWorkflowUi() {
+  const upload = document.getElementById("workflow-upload");
+  if (upload) upload.addEventListener("click", uploadWorkflowMaterial);
+  const refresh = document.getElementById("workflow-refresh-files");
+  if (refresh) refresh.addEventListener("click", refreshWorkflowFiles);
+  const start = document.getElementById("workflow-start");
+  if (start) start.addEventListener("click", startWorkflow);
+  const interrupt = document.getElementById("workflow-interrupt");
+  if (interrupt) interrupt.addEventListener("click", interruptWorkflow);
+  const approve = document.getElementById("workflow-approve");
+  if (approve) approve.addEventListener("click", () => confirmWorkflow(true));
+  const reject = document.getElementById("workflow-reject");
+  if (reject) reject.addEventListener("click", () => confirmWorkflow(false));
+}
+
+async function ensureWorkflowMeta() {
+  if (workflowMeta) return workflowMeta;
+  workflowMeta = await getJSON("/api/workflows/meeting/meta");
+  const limits = document.getElementById("workflow-limits");
+  if (limits) {
+    limits.textContent = workflowMeta.limits_note || ("步数上限 " + workflowMeta.max_steps + "，总时间上限 " + workflowMeta.max_seconds + " 秒");
+  }
+  paintWorkflowRoles(workflowMeta);
+  return workflowMeta;
+}
+
+function paintWorkflowRoles(meta) {
+  const box = document.getElementById("workflow-roles");
+  if (!box) return;
+  box.innerHTML = "";
+  const roles = meta.roles || {};
+  ["researcher", "writer", "reviewer"].forEach((id) => {
+    const role = roles[id];
+    if (!role) return;
+    const card = document.createElement("div");
+    card.className = "platform-card";
+    const skill = (meta.skills && meta.skills[id]) || "";
+    card.innerHTML = "<h4>" + escapeHtml(role.name) + "</h4>"
+      + '<p class="meta">' + escapeHtml(role.duty) + "</p>"
+      + '<p class="hint">交接给下一棒需含：' + escapeHtml((role.handoff_must_include || []).join("、")) + "</p>"
+      + '<p class="hint">' + escapeHtml(skill) + "</p>";
+    box.appendChild(card);
+  });
+}
+
+function setWorkflowNote(text, isError) {
+  setPlatformNote("workflow-note", text, isError);
+}
+
+function paintSelectedMaterials() {
+  const box = document.getElementById("workflow-selected");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!workflowSelected.length) {
+    box.innerHTML = '<p class="muted">还没选材料。</p>';
+    return;
+  }
+  workflowSelected.forEach((item, idx) => {
+    const row = document.createElement("div");
+    row.className = "platform-card";
+    row.innerHTML = "<strong>" + escapeHtml(item.name) + "</strong>"
+      + '<p class="meta">' + escapeHtml(item.path) + "</p>";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ghost";
+    btn.textContent = "移除";
+    btn.addEventListener("click", () => {
+      workflowSelected.splice(idx, 1);
+      paintSelectedMaterials();
+    });
+    const actions = document.createElement("div");
+    actions.className = "row";
+    actions.appendChild(btn);
+    row.appendChild(actions);
+    box.appendChild(row);
+  });
+}
+
+async function refreshWorkflowFiles() {
+  try {
+    const data = await getJSON("/api/workflows/meeting/workspace-files");
+    const box = document.getElementById("workflow-files");
+    if (!box) return;
+    box.innerHTML = "";
+    (data.files || []).forEach((file) => {
+      const row = document.createElement("div");
+      row.className = "platform-card";
+      row.innerHTML = "<strong>" + escapeHtml(file.name) + "</strong>"
+        + '<p class="meta">' + escapeHtml(file.path) + " · " + file.bytes + " 字节</p>";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ghost";
+      btn.textContent = "加入本次材料";
+      btn.addEventListener("click", () => {
+        if (!workflowSelected.some((x) => x.path === file.path)) {
+          workflowSelected.push({ name: file.name, path: file.path });
+          paintSelectedMaterials();
+        }
+      });
+      const actions = document.createElement("div");
+      actions.className = "row";
+      actions.appendChild(btn);
+      row.appendChild(actions);
+      box.appendChild(row);
+    });
+    if (!(data.files || []).length) {
+      box.innerHTML = '<p class="muted">工作区里还没有可用的 md/txt/docx/pdf/xlsx。</p>';
+    }
+  } catch (err) {
+    setWorkflowNote(err.message || String(err), true);
+  }
+}
+
+async function uploadWorkflowMaterial() {
+  const input = document.getElementById("workflow-file");
+  if (!input || !input.files || !input.files[0]) {
+    setWorkflowNote("先选择要上传的文件。", true);
+    return;
+  }
+  const body = new FormData();
+  body.append("file", input.files[0]);
+  try {
+    const response = await fetch("/api/workflows/meeting/upload", { method: "POST", body });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "上传失败");
+    workflowSelected.push(data.material);
+    paintSelectedMaterials();
+    input.value = "";
+    setWorkflowNote("已上传并加入本次材料。", false);
+    await refreshWorkflowFiles();
+  } catch (err) {
+    setWorkflowNote(err.message || String(err), true);
+  }
+}
+
+async function startWorkflow() {
+  try {
+    await ensureWorkflowMeta();
+    const title = (document.getElementById("workflow-title") || {}).value || "";
+    const data = await postJSON("/api/workflows/meeting/start", {
+      title,
+      materials: workflowSelected,
+    });
+    workflowState = data.workflow;
+    paintWorkflow(workflowState);
+    setWorkflowNote("已开始。过程会写在下面。", false);
+    startWorkflowPolling();
+  } catch (err) {
+    setWorkflowNote(err.message || String(err), true);
+  }
+}
+
+async function interruptWorkflow() {
+  if (!workflowState || !workflowState.id) return;
+  try {
+    const data = await postJSON("/api/workflows/meeting/" + workflowState.id + "/interrupt", {});
+    workflowState = data.workflow;
+    paintWorkflow(workflowState);
+    setWorkflowNote("已请求中断。", false);
+  } catch (err) {
+    setWorkflowNote(err.message || String(err), true);
+  }
+}
+
+async function confirmWorkflow(approve) {
+  if (!workflowState || !workflowState.id) return;
+  try {
+    const data = await postJSON("/api/workflows/meeting/" + workflowState.id + "/confirm", { approve });
+    workflowState = data.workflow;
+    paintWorkflow(workflowState);
+    setWorkflowNote(approve ? "已保存到工作区。" : "已取消保存。", false);
+    stopWorkflowPolling();
+    await refreshWorkflowHistory();
+  } catch (err) {
+    setWorkflowNote(err.message || String(err), true);
+  }
+}
+
+function startWorkflowPolling() {
+  stopWorkflowPolling();
+  workflowTimer = setInterval(async () => {
+    if (!workflowState || !workflowState.id) return;
+    try {
+      const data = await getJSON("/api/workflows/meeting/" + workflowState.id);
+      workflowState = data.workflow;
+      paintWorkflow(workflowState);
+      if (workflowState.status !== "running" && workflowState.status !== "queued") {
+        if (workflowState.status !== "awaiting_confirmation") stopWorkflowPolling();
+        await refreshWorkflowHistory();
+      }
+    } catch (err) {
+      /* ignore poll errors */
+    }
+  }, 600);
+}
+
+function stopWorkflowPolling() {
+  if (workflowTimer) {
+    clearInterval(workflowTimer);
+    workflowTimer = null;
+  }
+}
+
+const WORKFLOW_STATUS_LABELS = {
+  queued: "排队中",
+  running: "执行中",
+  awaiting_confirmation: "等待你确认保存",
+  failed: "未通过",
+  interrupted: "已中断",
+  saved: "已保存",
+  rejected: "已取消保存",
+};
+
+const WORKFLOW_ROLE_LABELS = {
+  researcher: "材料研读",
+  writer: "文稿撰写",
+  reviewer: "核对审阅",
+};
+
+function workflowStatusLabel(status) {
+  return WORKFLOW_STATUS_LABELS[status] || status || "";
+}
+
+function paintWorkflow(wf) {
+  const status = document.getElementById("workflow-status");
+  const interrupt = document.getElementById("workflow-interrupt");
+  if (interrupt) interrupt.disabled = !(wf && wf.status === "running");
+  if (status && wf) {
+    status.innerHTML = "<p><strong>状态</strong> " + escapeHtml(workflowStatusLabel(wf.status))
+      + " · 步骤 " + wf.steps_used + "/" + wf.max_steps
+      + " · 已用 " + wf.elapsed_seconds + " / " + wf.max_seconds + " 秒"
+      + (wf.model_calls ? " · 模型调用 " + wf.model_calls + " 次" + (wf.model_name ? "（" + escapeHtml(wf.model_name) + "）" : "") : "")
+      + "</p>"
+      + '<p class="meta">' + escapeHtml(wf.limits_note || "") + "</p>"
+      + (wf.current_role ? '<p class="meta">当前角色：' + escapeHtml(WORKFLOW_ROLE_LABELS[wf.current_role] || wf.current_role) + "</p>" : "")
+      + (wf.stop_reason ? '<p class="hint">' + escapeHtml(wf.stop_reason) + "</p>" : "");
+  }
+  const handoffs = document.getElementById("workflow-handoffs");
+  if (handoffs) {
+    handoffs.innerHTML = "";
+    (wf.handoffs || []).forEach((h) => {
+      const el = document.createElement("div");
+      el.className = "platform-card";
+      const keys = Object.keys(h.payload || {});
+      el.innerHTML = "<h4>" + escapeHtml(h.from_name) + " → " + escapeHtml(h.to_name) + "</h4>"
+        + '<p class="meta">' + escapeHtml(h.reason) + " · " + escapeHtml(h.at) + "</p>"
+        + '<p class="hint">交接字段：' + escapeHtml(keys.join("、") || "无") + "</p>";
+      handoffs.appendChild(el);
+    });
+    if (!(wf.handoffs || []).length) handoffs.innerHTML = '<p class="muted">还没有交接。</p>';
+  }
+  const acceptance = document.getElementById("workflow-acceptance");
+  if (acceptance) {
+    acceptance.innerHTML = "";
+    const acc = wf.acceptance || null;
+    if (!acc || !acc.checks) {
+      acceptance.innerHTML = '<p class="muted">还没验收。</p>';
+    } else {
+      const head = document.createElement("div");
+      head.className = "platform-card";
+      head.innerHTML = "<h4>" + escapeHtml(acc.summary || "")
+        + ' <span class="chip ' + (acc.passed ? "is-live" : "is-off") + '">'
+        + (acc.passed ? "通过" : "未通过") + "</span></h4>";
+      acceptance.appendChild(head);
+      (acc.checks || []).forEach((c) => {
+        const el = document.createElement("div");
+        el.className = "platform-card";
+        el.innerHTML = "<strong>" + escapeHtml(c.name) + "</strong> "
+          + '<span class="chip ' + (c.passed ? "is-live" : "is-off") + '">'
+          + (c.passed ? "通过" : "未通过") + "</span>"
+          + '<p class="meta">' + escapeHtml(c.detail || "") + "</p>";
+        acceptance.appendChild(el);
+      });
+    }
+  }
+  const minutes = document.getElementById("workflow-minutes");
+  const todos = document.getElementById("workflow-todos");
+  if (minutes) minutes.textContent = (wf.draft && wf.draft.minutes_md) || "";
+  if (todos) todos.textContent = (wf.draft && wf.draft.todos_md) || "";
+  const box = document.getElementById("workflow-confirm-box");
+  const msg = document.getElementById("workflow-confirm-msg");
+  if (box) {
+    const show = wf.status === "awaiting_confirmation" && wf.acceptance && wf.acceptance.passed && wf.pending_save;
+    box.hidden = !show;
+    if (msg && wf.pending_save) msg.textContent = wf.pending_save.message || "";
+  }
+  const events = document.getElementById("workflow-events");
+  if (events) {
+    events.innerHTML = "";
+    (wf.events || []).slice().reverse().forEach((ev) => {
+      const el = document.createElement("div");
+      el.className = "platform-card";
+      el.innerHTML = '<p class="meta">#' + ev.id + " · " + escapeHtml(ev.kind)
+        + " · " + escapeHtml(ev.at || "") + "</p>"
+        + "<p>" + escapeHtml(ev.summary || "") + "</p>";
+      events.appendChild(el);
+    });
+  }
+}
+
+async function refreshWorkflowHistory() {
+  try {
+    const data = await getJSON("/api/workflows/meeting");
+    const box = document.getElementById("workflow-history");
+    if (!box) return;
+    box.innerHTML = "";
+    (data.workflows || []).forEach((item) => {
+      const el = document.createElement("div");
+      el.className = "platform-card";
+      el.innerHTML = "<h4>" + escapeHtml(item.title || item.id)
+        + ' <span class="chip">' + escapeHtml(workflowStatusLabel(item.status)) + "</span></h4>"
+        + '<p class="meta">' + escapeHtml(item.created_at || "")
+        + " · 步骤 " + (item.steps_used || 0) + "/" + (item.max_steps || "") + "</p>";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ghost";
+      btn.textContent = "查看";
+      btn.addEventListener("click", async () => {
+        const detail = await getJSON("/api/workflows/meeting/" + item.id);
+        workflowState = detail.workflow;
+        paintWorkflow(workflowState);
+      });
+      const row = document.createElement("div");
+      row.className = "row";
+      row.appendChild(btn);
+      el.appendChild(row);
+      box.appendChild(el);
+    });
+    if (!(data.workflows || []).length) box.innerHTML = '<p class="muted">还没有历史。</p>';
+  } catch (err) {
+    /* ignore */
+  }
+}
+
+async function refreshWorkflowView() {
+  await ensureWorkflowMeta();
+  paintSelectedMaterials();
+  await refreshWorkflowFiles();
+  await refreshWorkflowHistory();
+  if (workflowState) paintWorkflow(workflowState);
 }

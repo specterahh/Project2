@@ -13,6 +13,7 @@
   <p class="brand">办公助手</p>
   <nav class="top-nav" id="top-nav" aria-label="主视图">
     <button type="button" class="nav-tab is-on" data-view="task">当前任务</button>
+    <button type="button" class="nav-tab" data-view="workflow">纪要工作流</button>
     <button type="button" class="nav-tab" data-view="agents">多 Agent</button>
     <button type="button" class="nav-tab" data-view="knowledge">知识库</button>
     <button type="button" class="nav-tab" data-view="skills">技能</button>
@@ -163,6 +164,65 @@
           </div>
         </section>
       </div>
+    </div>
+
+<div id="view-workflow" class="platform-view" hidden>
+      <h2>纪要工作流</h2>
+      <p class="lead">上传或选择会议材料后，材料研读、文稿撰写、核对审阅按固定交接跑完，再自动验收。通过后才会请你确认保存。不会自动发送。</p>
+      <p class="hint" id="workflow-limits">步数上限 18，总时间上限 180 秒。</p>
+
+      <h3>三角色怎么分工</h3>
+      <div id="workflow-roles" class="stack"></div>
+
+      <h3>材料</h3>
+      <div class="form-grid">
+        <label>工作流标题<input id="workflow-title" maxlength="80" placeholder="例如：运维周例会纪要"></label>
+        <label>上传材料<input id="workflow-file" type="file" accept=".md,.markdown,.txt,.docx,.pdf,.xlsx,text/plain,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></label>
+      </div>
+      <div class="row">
+        <button type="button" class="primary" id="workflow-upload">上传到工作区</button>
+        <button type="button" class="ghost" id="workflow-refresh-files">刷新工作区文件</button>
+      </div>
+      <div id="workflow-files" class="stack"></div>
+      <p class="hint" id="workflow-materials-note">已选材料会列在下面。</p>
+      <div id="workflow-selected" class="stack"></div>
+      <div class="row">
+        <button type="button" class="primary" id="workflow-start">开始生成纪要和待办</button>
+        <button type="button" class="ghost" id="workflow-interrupt" disabled>中断</button>
+      </div>
+      <p class="hint" id="workflow-note" hidden></p>
+
+      <h3>当前过程</h3>
+      <div id="workflow-status" class="platform-card">
+        <p class="muted">还没有跑过。</p>
+      </div>
+      <h3>交接记录</h3>
+      <div id="workflow-handoffs" class="stack"></div>
+      <h3>自动验收</h3>
+      <div id="workflow-acceptance" class="stack"></div>
+      <h3>文稿预览</h3>
+      <div class="form-grid workflow-preview-grid">
+        <div>
+          <h4>会议纪要</h4>
+          <pre id="workflow-minutes" class="workflow-pre"></pre>
+        </div>
+        <div>
+          <h4>待办清单</h4>
+          <pre id="workflow-todos" class="workflow-pre"></pre>
+        </div>
+      </div>
+      <div id="workflow-confirm-box" class="platform-card" hidden>
+        <h4>确认保存</h4>
+        <p id="workflow-confirm-msg" class="meta"></p>
+        <div class="row">
+          <button type="button" class="primary" id="workflow-approve">确认保存到工作区</button>
+          <button type="button" class="ghost" id="workflow-reject">先不保存</button>
+        </div>
+      </div>
+      <h3>过程事件</h3>
+      <div id="workflow-events" class="stack"></div>
+      <h3>历史记录</h3>
+      <div id="workflow-history" class="stack"></div>
     </div>
 
     <div id="view-agents" class="platform-view" hidden>

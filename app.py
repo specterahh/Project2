@@ -19,6 +19,7 @@ import tools
 import workspace_config
 import platform_hub
 import knowledge_base
+import meeting_workflow
 from agent_loop import (
     DEFAULT_BASE_URL,
     ConfigError,
@@ -146,6 +147,16 @@ def create_app(
     )
     kb.open()
     app.config["KNOWLEDGE"] = kb
+    wf_path = None
+    if store_path is not None:
+        wf_path = Path(store_path).with_name(meeting_workflow.WF_DB)
+    elif settings_path is not None:
+        wf_path = Path(settings_path).with_name(meeting_workflow.WF_DB)
+    elif workspace is None:
+        wf_path = install / meeting_workflow.WF_DB
+    workflows = meeting_workflow.WorkflowStore(path=wf_path)
+    workflows.open()
+    app.config["WORKFLOWS"] = workflows
     for loaded in app.config["TASKS"].values():
         loaded.platform = hub
         loaded.knowledge = kb
@@ -827,6 +838,161 @@ def create_app(
             message=kb.format_search_result(hits),
         )
 
+
+    @app.get("/api/workflows/meeting/meta")
+    def workflow_meeting_meta():
+        return jsonify(
+            ok=True,
+            max_steps=meeting_workflow.MAX_STEPS,
+            max_seconds=meeting_workflow.MAX_SECONDS,
+            roles=meeting_workflow.ROLE_SPECS,
+            skills=meeting_workflow.SKILL_INSTRUCTIONS,
+            limits_note=f"步数上限 {meeting_workflow.MAX_STEPS}，总时间上限 {meeting_workflow.MAX_SECONDS} 秒",
+        )
+
+    @app.get("/api/workflows/meeting")
+    def workflow_meeting_list():
+        store = app.config["WORKFLOWS"]
+        live = [r.public() for r in store.runs.values()]
+        saved = store.load_all()
+        # 内存中的覆盖同 id
+        by_id = {item["id"]: item for item in saved}
+        for item in live:
+            by_id[item["id"]] = item
+        items = sorted(by_id.values(), key=lambda x: x.get("created_at") or "", reverse=True)
+        return jsonify(ok=True, workflows=items[:50])
+
+    @app.get("/api/workflows/meeting/<workflow_id>")
+    def workflow_meeting_detail(workflow_id: str):
+        store = app.config["WORKFLOWS"]
+        run = store.runs.get(workflow_id)
+        if run is not None:
+            return jsonify(ok=True, workflow=run.public())
+        payload = store.get_payload(workflow_id)
+        if not payload:
+            return jsonify(ok=False, error="没有这条工作流记录。"), 404
+        public = {k: v for k, v in payload.items() if not str(k).startswith("_")}
+        return jsonify(ok=True, workflow=public)
+
+    @app.post("/api/workflows/meeting/upload")
+    def workflow_meeting_upload():
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能上传材料。", code="forbidden"), 403
+        uploaded = request.files.get("file")
+        if uploaded is None or not uploaded.filename:
+            return jsonify(ok=False, error="先选择要上传的材料。"), 400
+        raw_name = Path(uploaded.filename).name
+        safe = "".join(ch for ch in raw_name if ch not in '<>:"/\\|?*').strip() or "材料.txt"
+        workspace = app.config["WORKSPACE_STATE"].get()
+        folder = workspace / "会议材料"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / safe
+        data = uploaded.read()
+        if len(data) > 5_000_000:
+            return jsonify(ok=False, error="单个材料不要超过 5MB。"), 400
+        target.write_bytes(data)
+        rel = tools.relative(workspace, target)
+        hub.audit("workflow.upload", rel)
+        return jsonify(ok=True, material={"name": safe, "path": rel, "bytes": len(data)})
+
+    @app.get("/api/workflows/meeting/workspace-files")
+    def workflow_meeting_workspace_files():
+        workspace = app.config["WORKSPACE_STATE"].get()
+        root = workspace.resolve()
+        items = []
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            try:
+                rel = path.resolve().relative_to(root)
+            except ValueError:
+                continue
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            if rel.suffix.lower() not in {".md", ".markdown", ".txt", ".docx", ".pdf", ".xlsx"}:
+                continue
+            items.append({"name": path.name, "path": rel.as_posix(), "bytes": path.stat().st_size})
+            if len(items) >= 200:
+                break
+        return jsonify(ok=True, files=items)
+
+    @app.post("/api/workflows/meeting/start")
+    def workflow_meeting_start():
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能启动工作流。", code="forbidden"), 403
+        body = request.get_json(silent=True) or {}
+        materials = body.get("materials") or []
+        if not isinstance(materials, list):
+            return jsonify(ok=False, error="materials 格式不对。"), 400
+        cleaned = []
+        for item in materials:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path") or "").strip()
+            name = str(item.get("name") or path).strip() or path
+            if path:
+                cleaned.append({"name": name, "path": path})
+        title = str(body.get("title") or "").strip()
+        demo_slow = bool(body.get("demo_slow"))
+        run = meeting_workflow.create_run(cleaned, title=title)
+        store = app.config["WORKFLOWS"]
+        store.runs[run.id] = run
+        store.save(run)
+        hub.audit("workflow.start", f"{run.id} / {run.title}")
+        workspace = app.config["WORKSPACE_STATE"].get()
+
+        def _job(active: meeting_workflow.WorkflowRun) -> None:
+            meeting_workflow.run_workflow(
+                active,
+                workspace,
+                store,
+                step_pause=0.35 if demo_slow else 0.0,
+                model_caller=app.config.get("WORKFLOW_MODEL_CALLER"),
+            )
+
+        threading.Thread(target=_job, args=(run,), daemon=True).start()
+        return jsonify(ok=True, workflow=run.public())
+
+    @app.post("/api/workflows/meeting/<workflow_id>/interrupt")
+    def workflow_meeting_interrupt(workflow_id: str):
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能中断工作流。", code="forbidden"), 403
+        store = app.config["WORKFLOWS"]
+        run = store.runs.get(workflow_id)
+        if run is None:
+            return jsonify(ok=False, error="没有这条正在运行的工作流。"), 404
+        meeting_workflow.request_interrupt(run, store)
+        hub.audit("workflow.interrupt", workflow_id)
+        return jsonify(ok=True, workflow=run.public())
+
+    @app.post("/api/workflows/meeting/<workflow_id>/confirm")
+    def workflow_meeting_confirm(workflow_id: str):
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能确认保存。", code="forbidden"), 403
+        store = app.config["WORKFLOWS"]
+        run = store.runs.get(workflow_id)
+        if run is None:
+            payload = store.get_payload(workflow_id)
+            if not payload:
+                return jsonify(ok=False, error="没有这条工作流记录。"), 404
+            return jsonify(ok=False, error="这条记录已结束，不能再确认。"), 400
+        body = request.get_json(silent=True) or {}
+        approve = bool(body.get("approve"))
+        try:
+            meeting_workflow.confirm_save(
+                run,
+                app.config["WORKSPACE_STATE"].get(),
+                store,
+                approve,
+            )
+        except meeting_workflow.WorkflowError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        hub.audit("workflow.confirm", f"{workflow_id} / {'保存' if approve else '取消'}")
+        return jsonify(ok=True, workflow=run.public())
 
     return app
 
