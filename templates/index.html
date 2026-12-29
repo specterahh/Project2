@@ -13,6 +13,7 @@
   <p class="brand">办公助手</p>
   <nav class="top-nav" id="top-nav" aria-label="主视图">
     <button type="button" class="nav-tab is-on" data-view="task">当前任务</button>
+    <button type="button" class="nav-tab" data-view="challenge">Challenge</button>
     <button type="button" class="nav-tab" data-view="workflow">纪要工作流</button>
     <button type="button" class="nav-tab" data-view="agents">多 Agent</button>
     <button type="button" class="nav-tab" data-view="knowledge">知识库</button>
@@ -24,6 +25,7 @@
   </nav>
   <div class="top-meta">
     <p class="pill" id="header-user"><span>用户</span> <strong id="header-user-name">管理员</strong></p>
+    <button type="button" class="pill challenge-bell" id="challenge-bell" hidden>通知 <strong id="challenge-bell-count">0</strong></button>
     <p class="pill" id="header-workspace"><span>工作区</span> <strong id="header-workspace-name">…</strong></p>
     <p class="pill" id="header-model"><span>模型</span> <strong id="header-model-name">deepseek-flash</strong></p>
   </div>
@@ -166,7 +168,114 @@
       </div>
     </div>
 
-<div id="view-workflow" class="platform-view" hidden>
+
+    <div id="view-challenge" class="platform-view" hidden>
+      <h2>Challenge</h2>
+      <nav class="challenge-subnav" id="challenge-subnav" aria-label="Challenge 分区">
+        <button type="button" class="chip is-live" data-challenge-panel="tasks">Challenge 任务</button>
+        <button type="button" class="chip" data-challenge-panel="submit">提交 Challenge</button>
+        <button type="button" class="chip" data-challenge-panel="records">提交记录</button>
+        <button type="button" class="chip" data-challenge-panel="portfolio">我的作品集</button>
+        <button type="button" class="chip" data-challenge-panel="profile">个人中心</button>
+        <button type="button" class="chip" data-challenge-panel="notices">通知</button>
+      </nav>
+      <p class="hint" id="challenge-note" hidden></p>
+
+      <section id="challenge-panel-tasks" class="challenge-panel">
+        <h3>Challenge 任务</h3>
+        <div id="challenge-task-list" class="stack"></div>
+        <div id="challenge-task-detail" class="platform-card" hidden>
+          <h4 id="challenge-detail-name"></h4>
+          <p class="meta" id="challenge-detail-summary"></p>
+          <h4>功能要求</h4>
+          <pre class="workflow-pre" id="challenge-detail-requirements"></pre>
+          <h4>评分标准</h4>
+          <pre class="workflow-pre" id="challenge-detail-rubric"></pre>
+          <div class="row">
+            <button type="button" class="primary" id="challenge-go-submit">去提交</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="challenge-panel-submit" class="challenge-panel" hidden>
+        <h3>提交 Challenge</h3>
+        <div class="form-grid">
+          <label>Challenge
+            <select id="challenge-submit-id"></select>
+          </label>
+          <label>GitHub 公开仓库链接
+            <input id="challenge-repo" spellcheck="false">
+          </label>
+          <label>粘贴的源码
+            <textarea id="challenge-source" rows="8" spellcheck="false"></textarea>
+          </label>
+          <label>如何启动和测试
+            <textarea id="challenge-howto" rows="3"></textarea>
+          </label>
+          <label>已知问题
+            <textarea id="challenge-issues" rows="3"></textarea>
+          </label>
+        </div>
+        <div class="row">
+          <button type="button" class="primary" id="challenge-submit-btn">提交并评审</button>
+        </div>
+        <div id="challenge-submit-result" class="stack"></div>
+      </section>
+
+      <section id="challenge-panel-records" class="challenge-panel" hidden>
+        <h3>提交记录</h3>
+        <div id="challenge-record-list" class="stack"></div>
+        <div id="challenge-record-detail" class="stack"></div>
+      </section>
+
+      <section id="challenge-panel-portfolio" class="challenge-panel" hidden>
+        <h3>我的作品集</h3>
+        <div id="challenge-portfolio-list" class="stack"></div>
+        <div id="challenge-portfolio-detail" class="stack"></div>
+      </section>
+
+      <section id="challenge-panel-profile" class="challenge-panel" hidden>
+        <h3>个人中心</h3>
+        <div class="form-grid">
+          <label>姓名<input id="challenge-profile-name" maxlength="40"></label>
+          <label>学号<input id="challenge-profile-sid" maxlength="40"></label>
+        </div>
+        <div class="row">
+          <button type="button" class="primary" id="challenge-profile-save">保存</button>
+        </div>
+      </section>
+
+      <section id="challenge-panel-notices" class="challenge-panel" hidden>
+        <h3>通知</h3>
+        <div class="platform-card" id="challenge-feishu-box">
+          <h4>飞书连接 <span class="feishu-help-wrap" id="challenge-feishu-help-wrap"><button type="button" class="feishu-help-btn" id="challenge-feishu-help" aria-label="飞书添加指南" aria-describedby="challenge-feishu-help-tip" aria-haspopup="dialog" aria-controls="challenge-feishu-guide" aria-expanded="false"><span aria-hidden="true">?</span></button><span class="feishu-help-tip" id="challenge-feishu-help-tip" role="tooltip">help</span></span> <span class="chip" id="challenge-feishu-status">未连接</span></h4>
+          <ol id="challenge-feishu-steps" style="margin: 10px 0 4px; padding-left: 22px; line-height: 1.8;">
+            <li>打开飞书群，点右上角「…」→「设置」→「群机器人」→「添加机器人」，添加「自定义机器人」。</li>
+            <li>复制机器人的地址（飞书里叫「webhook 地址」）。已添加的机器人可点群名称右侧的机器人图标查看。</li>
+            <li>粘贴到这里，点「保存」，再点「发送测试消息」。</li>
+          </ol>
+          <p class="meta">签名校验没开启时，密钥不用填。</p>
+          <p class="meta" id="challenge-feishu-saved" hidden></p>
+          <div class="form-grid">
+            <label>飞书机器人地址
+              <input id="challenge-feishu-webhook" type="password" spellcheck="false" autocomplete="off">
+            </label>
+            <label>签名校验密钥（可不填）
+              <input id="challenge-feishu-secret" type="password" spellcheck="false" autocomplete="off">
+            </label>
+          </div>
+          <div class="row">
+            <button type="button" class="primary" id="challenge-feishu-save">保存</button>
+            <button type="button" class="ghost" id="challenge-feishu-test">发送测试消息</button>
+            <button type="button" class="ghost" id="challenge-feishu-disconnect">断开</button>
+          </div>
+          <p class="hint" id="challenge-feishu-note" hidden></p>
+        </div>
+        <div id="challenge-notice-list" class="stack"></div>
+      </section>
+    </div>
+
+    <div id="view-workflow" class="platform-view" hidden>
       <h2>纪要工作流</h2>
       <p class="lead">上传或选择会议材料后，材料研读、文稿撰写、核对审阅按固定交接跑完，再自动验收。通过后才会请你确认保存。不会自动发送。</p>
       <p class="hint" id="workflow-limits">步数上限 18，总时间上限 180 秒。</p>
@@ -347,6 +456,82 @@
     <article id="preview" class="preview"><p class="muted">还没有可以预览的文件。</p></article>
   </aside>
 </div>
+<dialog id="challenge-feishu-guide" class="feishu-guide" aria-labelledby="challenge-feishu-guide-title">
+  <div class="feishu-guide-head">
+    <h2 id="challenge-feishu-guide-title">飞书添加指南</h2>
+    <button type="button" class="ghost tiny" id="challenge-feishu-guide-close">关闭</button>
+  </div>
+  <div class="feishu-guide-body" id="challenge-feishu-guide-body">
+    <section>
+      <h3>1. 在飞书群里添加自定义机器人</h3>
+      <ol>
+        <li>打开电脑版飞书，进入要接收评审结果的群。机器人发的消息，这个群里的成员都能看到。</li>
+        <li>点群窗口右上角的「…」，再点「设置」。</li>
+        <li>在右侧的「设置」里点「群机器人」，再点「添加机器人」。</li>
+        <li>找到并点击「自定义机器人」。填写机器人名称，也可以设置头像和描述，然后点「添加」。</li>
+      </ol>
+      <p>群里已经有可以用的自定义机器人，就不用再添加，直接看第 2 步。如果无法添加机器人，可以请群主帮忙添加。</p>
+    </section>
+    <section>
+      <h3>2. 复制机器人地址</h3>
+      <p>添加完成后，飞书会给出这个机器人的地址，在飞书里叫「webhook 地址」。复制完整地址，再点飞书里的「完成」。</p>
+      <p>如果已经关掉了添加窗口，回到这个飞书群，点群名称右侧的机器人图标，打开对应的自定义机器人，从那里复制地址。</p>
+      <p>地址通常以 https://open.feishu.cn/ 开头。要从开头一直复制到末尾，不要填飞书账号、群名称或群链接。每个自定义机器人只属于添加它的那个群。</p>
+      <p>知道这个地址的人都能往群里发消息，请不要把地址和后面提到的密钥发到公开的地方。</p>
+    </section>
+    <section>
+      <h3>3. 签名校验密钥（可不填）</h3>
+      <p>机器人没有开启「签名校验」时，「签名校验密钥（可不填）」留空，直接做第 4 步。</p>
+      <p>需要使用密钥时，按下面的步骤操作：</p>
+      <ol>
+        <li>在飞书群名称右侧点机器人图标，打开同一个自定义机器人。</li>
+        <li>在「安全设置」里选择「签名校验」，点「复制」，复制飞书提供的密钥。</li>
+        <li>点飞书里的「保存」，保存机器人的设置。</li>
+        <li>回到办公助手，把密钥粘贴到「签名校验密钥（可不填）」。</li>
+      </ol>
+    </section>
+    <section>
+      <h3>4. 粘贴到办公助手并保存</h3>
+      <ol>
+        <li>关闭这个指南，回到「飞书连接」。如果离开了这个页面，点办公助手页顶的「Challenge」，再点「通知」。</li>
+        <li>用左键点「飞书机器人地址」输入框，按 Ctrl+V 粘贴，或点右键选择粘贴。输入框里显示圆点是正常的。</li>
+        <li>点「保存」。保存成功后，页面提示「飞书连接已保存。」，标题旁显示「已连接」，输入框上方显示遮住一部分的地址，最后几位可以用来核对。</li>
+      </ol>
+      <p>保存后输入框会清空，地址已经存下来了。保存本身不会往飞书群发消息。如果提示地址格式不对，回到飞书重新复制完整地址，再保存一次。</p>
+    </section>
+    <section>
+      <h3>5. 发送测试消息</h3>
+      <p>点一次「发送测试消息」，等待页面结果。页面提示「测试消息已发送。」后，打开刚才的飞书群，群里会收到一条「办公助手飞书连接测试」。</p>
+      <p>之后每次 Challenge 评审完成，办公助手会自动把 Challenge 名称、学生姓名和评分发到这个群，不用重新填写地址。</p>
+    </section>
+    <section>
+      <h3>6. 发送失败怎么办</h3>
+      <p>失败原因会显示在「飞书连接」的按钮下方。评审通知发送失败时，「通知」页下方对应的那条通知里也会写明原因。</p>
+      <ul>
+        <li>地址格式不对或地址无效：回到飞书群，从机器人那里重新复制完整地址，粘贴到办公助手后点「保存」。</li>
+        <li>提示还没有连接飞书：先填写地址并点「保存」。</li>
+        <li>签名校验没通过：按第 3 步，从同一个机器人重新复制密钥，填入办公助手后点「保存」。已经保存过地址时，只填密钥再点「保存」也可以，原来的地址会保留。</li>
+        <li>电脑时间和飞书不一致：校准这台电脑的日期和时间。</li>
+        <li>消息没有包含要求的关键词：打开飞书里这个机器人的「安全设置」，检查「自定义关键词」。机器人只会发送包含这些关键词的消息。</li>
+        <li>机器人限制了发送消息的网络：检查飞书里这个机器人「安全设置」中的「IP 白名单」。</li>
+        <li>连不上飞书或连接超时：检查电脑网络，网络恢复后再发。</li>
+        <li>发送太频繁：等一会儿再发。</li>
+        <li>机器人已停用：到飞书群里检查这个机器人。</li>
+      </ul>
+      <p>测试消息发送失败的，处理好后重新点「发送测试消息」。</p>
+      <p>评审通知发送失败的，处理好后到「通知」页下方找到这条通知，点「重试发送」。成功后，这条通知显示「已发送到飞书」，不用重新提交 Challenge。飞书发送失败不影响评审结果，站内通知里仍能看到结果。</p>
+    </section>
+    <section>
+      <h3>7. 更换飞书群或停止发送</h3>
+      <p>要换到另一个群，先在新群里添加自定义机器人，再把新地址填入办公助手。新机器人开启了签名校验的，同时填写它的密钥。点「保存」后，发送一条测试消息。</p>
+      <p>之前保存过密钥，现在飞书里已经关闭签名校验：同一个地址再次保存时，密钥留空仍会保留原来的密钥。这时先点「断开」，再填写机器人地址，密钥留空，点「保存」。</p>
+      <p>不想再往飞书发消息，点「断开」。断开后，评审结果仍会保留在站内通知里，飞书群里的机器人不会被删除。</p>
+    </section>
+  </div>
+  <div class="feishu-guide-foot">
+    <button type="button" class="primary" id="challenge-feishu-guide-done">关闭</button>
+  </div>
+</dialog>
 <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
 </html>

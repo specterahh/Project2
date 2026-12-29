@@ -1153,11 +1153,12 @@ function switchView(name) {
   });
   const taskView = document.getElementById("view-task");
   if (taskView) taskView.hidden = currentView !== "task";
-  ["workflow", "agents", "knowledge", "skills", "mcp", "schedules", "users", "monitor"].forEach((key) => {
+  ["challenge", "workflow", "agents", "knowledge", "skills", "mcp", "schedules", "users", "monitor"].forEach((key) => {
     const el = document.getElementById("view-" + key);
     if (el) el.hidden = currentView !== key;
   });
   if (currentView === "workflow") refreshWorkflowView();
+  else if (currentView === "challenge") refreshChallengeView();
   else if (currentView !== "task") refreshPlatform();
 }
 
@@ -1745,6 +1746,7 @@ let workflowMeta = null;
 function bindWorkflowUi() {
   const upload = document.getElementById("workflow-upload");
   if (upload) upload.addEventListener("click", uploadWorkflowMaterial);
+  bindChallengeUi();
   const refresh = document.getElementById("workflow-refresh-files");
   if (refresh) refresh.addEventListener("click", refreshWorkflowFiles);
   const start = document.getElementById("workflow-start");
@@ -2083,3 +2085,558 @@ async function refreshWorkflowView() {
   await refreshWorkflowHistory();
   if (workflowState) paintWorkflow(workflowState);
 }
+
+
+
+let challengeState = {
+  panel: "tasks",
+  challenges: [],
+  dimensions: [],
+  selectedId: "",
+  lastSubmission: null,
+};
+
+function setChallengeNote(text, isError) {
+  setPlatformNote("challenge-note", text, isError);
+}
+
+function switchChallengePanel(name) {
+  challengeState.panel = name || "tasks";
+  document.querySelectorAll("#challenge-subnav [data-challenge-panel]").forEach((btn) => {
+    btn.classList.toggle("is-live", btn.dataset.challengePanel === challengeState.panel);
+  });
+  ["tasks", "submit", "records", "portfolio", "profile", "notices"].forEach((key) => {
+    const el = document.getElementById("challenge-panel-" + key);
+    if (el) el.hidden = challengeState.panel !== key;
+  });
+  if (challengeState.panel === "tasks") paintChallengeTasks();
+  if (challengeState.panel === "submit") paintChallengeSubmitForm();
+  if (challengeState.panel === "records") refreshChallengeRecords();
+  if (challengeState.panel === "portfolio") refreshChallengePortfolio();
+  if (challengeState.panel === "profile") refreshChallengeProfile();
+  if (challengeState.panel === "notices") {
+    refreshChallengeNotices();
+    refreshChallengeFeishu();
+  }
+}
+
+async function refreshChallengeView() {
+  try {
+    const meta = await getJSON("/api/challenge/meta");
+    challengeState.challenges = meta.challenges || [];
+    challengeState.dimensions = meta.dimensions || [];
+    if (!challengeState.selectedId && challengeState.challenges.length) {
+      challengeState.selectedId = challengeState.challenges[0].id;
+    }
+    switchChallengePanel(challengeState.panel || "tasks");
+    await refreshChallengeBell();
+  } catch (err) {
+    setChallengeNote(err.message || String(err), true);
+  }
+}
+
+function paintChallengeTasks() {
+  const box = document.getElementById("challenge-task-list");
+  if (!box) return;
+  box.innerHTML = "";
+  (challengeState.challenges || []).forEach((ch) => {
+    const el = document.createElement("div");
+    el.className = "platform-card";
+    el.innerHTML = "<h4>" + escapeHtml(ch.name) + "</h4>"
+      + '<p class="meta">' + escapeHtml(ch.summary || "") + "</p>";
+    const row = document.createElement("div");
+    row.className = "row";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "primary";
+    btn.textContent = "查看要求";
+    btn.addEventListener("click", () => showChallengeDetail(ch.id));
+    row.appendChild(btn);
+    el.appendChild(row);
+    box.appendChild(el);
+  });
+}
+
+async function showChallengeDetail(id) {
+  try {
+    const data = await getJSON("/api/challenge/challenges/" + encodeURIComponent(id));
+    const ch = data.challenge;
+    challengeState.selectedId = ch.id;
+    const detail = document.getElementById("challenge-task-detail");
+    if (!detail) return;
+    detail.hidden = false;
+    document.getElementById("challenge-detail-name").textContent = ch.name || "";
+    document.getElementById("challenge-detail-summary").textContent = ch.summary || "";
+    document.getElementById("challenge-detail-requirements").textContent = ch.requirements || "";
+    document.getElementById("challenge-detail-rubric").textContent = ch.rubric || "";
+  } catch (err) {
+    setChallengeNote(err.message || String(err), true);
+  }
+}
+
+function paintChallengeSubmitForm() {
+  const sel = document.getElementById("challenge-submit-id");
+  if (!sel) return;
+  const current = challengeState.selectedId || sel.value;
+  sel.innerHTML = "";
+  (challengeState.challenges || []).forEach((ch) => {
+    const opt = document.createElement("option");
+    opt.value = ch.id;
+    opt.textContent = ch.name;
+    sel.appendChild(opt);
+  });
+  if (current) sel.value = current;
+}
+
+function challengeStatusLabel(item) {
+  if (item && item.status_label) return item.status_label;
+  const map = { reviewed: "已评审", demo: "演示", reviewing: "评审中" };
+  return map[(item && item.status) || ""] || "未知";
+}
+
+function renderReviewBlock(submission, mount) {
+  if (!mount) return;
+  mount.innerHTML = "";
+  if (!submission) {
+    mount.innerHTML = '<p class="muted">还没有结果。</p>';
+    return;
+  }
+  const review = submission.review || {};
+  const card = document.createElement("div");
+  card.className = "platform-card";
+  const modeLabel = review.mode === "demo" ? "演示结果" : "AI 评审";
+  card.innerHTML = "<h4>" + escapeHtml(submission.challenge_name || "")
+    + ' <span class="chip">' + escapeHtml(modeLabel) + "</span></h4>"
+    + '<p class="meta">' + escapeHtml(submission.created_at || "")
+    + " · " + escapeHtml(submission.student_name || "")
+    + " · " + escapeHtml(submission.student_no || "") + "</p>"
+    + "<p>" + escapeHtml(review.summary || "") + "</p>";
+  mount.appendChild(card);
+
+  const scores = document.createElement("div");
+  scores.className = "challenge-score-grid";
+  (review.dimensions || []).forEach((d) => {
+    const el = document.createElement("div");
+    el.className = "platform-card";
+    el.innerHTML = "<strong>" + escapeHtml(d.name || "") + "</strong>"
+      + '<p class="meta">分数 ' + escapeHtml(String(d.score ?? "")) + " / 10</p>"
+      + "<p>" + escapeHtml(d.comment || "") + "</p>";
+    scores.appendChild(el);
+  });
+  mount.appendChild(scores);
+
+  const sugg = document.createElement("div");
+  sugg.className = "platform-card";
+  sugg.innerHTML = "<h4>改进建议</h4>";
+  const ul = document.createElement("ul");
+  (review.suggestions || []).forEach((s) => {
+    const li = document.createElement("li");
+    li.textContent = s;
+    ul.appendChild(li);
+  });
+  if (!(review.suggestions || []).length) {
+    const li = document.createElement("li");
+    li.textContent = "无";
+    ul.appendChild(li);
+  }
+  sugg.appendChild(ul);
+  mount.appendChild(sugg);
+
+  const scope = review.scope || {};
+  const scopeCard = document.createElement("div");
+  scopeCard.className = "platform-card";
+  const files = (scope.files_read || []).join("、") || "无";
+  const skipped = (scope.skipped || []).slice(0, 12).map((s) => {
+    if (typeof s === "string") return s;
+    return (s.path || "") + (s.reason ? "（" + s.reason + "）" : "");
+  }).join("、") || "无";
+  scopeCard.innerHTML = "<h4>评审范围</h4>"
+    + '<p class="meta">提交 ' + escapeHtml(scope.commit_sha || "（无仓库提交）") + "</p>"
+    + "<p>仓库：" + escapeHtml(scope.repo_url || submission.repo_url || "无") + "</p>"
+    + "<p>分支：" + escapeHtml(scope.default_branch || submission.default_branch || "无") + "</p>"
+    + "<p>已读文件：" + escapeHtml(files) + "</p>"
+    + "<p>跳过：" + escapeHtml(skipped) + "</p>"
+    + "<p>字符数：" + escapeHtml(String(scope.chars_read || 0))
+    + " / " + escapeHtml(String(scope.max_chars || "")) + "</p>"
+    + "<p>" + escapeHtml(scope.note || "仅静态阅读，不运行提交的代码。") + "</p>";
+  mount.appendChild(scopeCard);
+
+  if (submission.repo_url || submission.how_to_run || submission.known_issues) {
+    const meta = document.createElement("div");
+    meta.className = "platform-card";
+    meta.innerHTML = "<h4>提交内容</h4>"
+      + "<p>仓库：" + escapeHtml(submission.repo_url || "无") + "</p>"
+      + "<p>启动和测试：" + escapeHtml(submission.how_to_run || "未填") + "</p>"
+      + "<p>已知问题：" + escapeHtml(submission.known_issues || "未填") + "</p>";
+    mount.appendChild(meta);
+  }
+}
+
+async function submitChallenge() {
+  setChallengeNote("", false);
+  const payload = {
+    challenge_id: document.getElementById("challenge-submit-id").value,
+    repo_url: document.getElementById("challenge-repo").value.trim(),
+    pasted_source: document.getElementById("challenge-source").value,
+    how_to_run: document.getElementById("challenge-howto").value,
+    known_issues: document.getElementById("challenge-issues").value,
+  };
+  const btn = document.getElementById("challenge-submit-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const data = await postJSON("/api/challenge/submit", payload);
+    challengeState.lastSubmission = data.submission;
+    challengeState.selectedId = payload.challenge_id;
+    renderReviewBlock(data.submission, document.getElementById("challenge-submit-result"));
+    const fs = (data.submission && data.submission.feishu) || {};
+    if (fs.status === "failed") {
+      setChallengeNote("提交完成，评审结果如下。飞书发送失败，可在通知里重试发送。", true);
+    } else if (fs.status === "sent") {
+      setChallengeNote("提交完成，评审结果如下。已发送到飞书。", false);
+    } else {
+      setChallengeNote("提交完成，评审结果如下。", false);
+    }
+    await refreshChallengeBell();
+  } catch (err) {
+    setChallengeNote(err.message || String(err), true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function refreshChallengeRecords() {
+  const box = document.getElementById("challenge-record-list");
+  const detail = document.getElementById("challenge-record-detail");
+  if (!box) return;
+  box.innerHTML = "";
+  if (detail) detail.innerHTML = "";
+  try {
+    const data = await getJSON("/api/challenge/submissions");
+    const list = data.submissions || [];
+    if (!list.length) {
+      box.innerHTML = '<p class="muted">还没有提交。</p>';
+      return;
+    }
+    list.forEach((item) => {
+      const el = document.createElement("div");
+      el.className = "platform-card";
+      el.innerHTML = "<h4>" + escapeHtml(item.challenge_name || item.id)
+        + ' <span class="chip">' + escapeHtml(challengeStatusLabel(item)) + "</span></h4>"
+        + '<p class="meta">' + escapeHtml(item.created_at || "") + "</p>";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ghost";
+      btn.textContent = "查看评审";
+      btn.addEventListener("click", async () => {
+        try {
+          const detailData = await getJSON("/api/challenge/submissions/" + item.id);
+          renderReviewBlock(detailData.submission, detail);
+        } catch (err) {
+          setChallengeNote(err.message || String(err), true);
+        }
+      });
+      const row = document.createElement("div");
+      row.className = "row";
+      row.appendChild(btn);
+      el.appendChild(row);
+      box.appendChild(el);
+    });
+  } catch (err) {
+    setChallengeNote(err.message || String(err), true);
+  }
+}
+
+async function refreshChallengePortfolio() {
+  const box = document.getElementById("challenge-portfolio-list");
+  const detail = document.getElementById("challenge-portfolio-detail");
+  if (!box) return;
+  box.innerHTML = "";
+  if (detail) detail.innerHTML = "";
+  try {
+    const data = await getJSON("/api/challenge/portfolio");
+    const list = data.items || [];
+    if (!list.length) {
+      box.innerHTML = '<p class="muted">还没有作品。</p>';
+      return;
+    }
+    list.forEach((item) => {
+      const el = document.createElement("div");
+      el.className = "platform-card";
+      const dims = ((item.review || {}).dimensions || [])
+        .map((d) => d.name + " " + d.score)
+        .join(" · ");
+      el.innerHTML = "<h4>" + escapeHtml(item.challenge_name || item.id) + "</h4>"
+        + '<p class="meta">' + escapeHtml(item.created_at || "") + "</p>"
+        + "<p>" + escapeHtml(dims) + "</p>";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ghost";
+      btn.textContent = "查看";
+      btn.addEventListener("click", async () => {
+        try {
+          const detailData = await getJSON("/api/challenge/submissions/" + item.id);
+          renderReviewBlock(detailData.submission, detail);
+        } catch (err) {
+          setChallengeNote(err.message || String(err), true);
+        }
+      });
+      const row = document.createElement("div");
+      row.className = "row";
+      row.appendChild(btn);
+      el.appendChild(row);
+      box.appendChild(el);
+    });
+  } catch (err) {
+    setChallengeNote(err.message || String(err), true);
+  }
+}
+
+async function refreshChallengeProfile() {
+  try {
+    const data = await getJSON("/api/challenge/profile");
+    const p = data.profile || {};
+    const name = document.getElementById("challenge-profile-name");
+    const sid = document.getElementById("challenge-profile-sid");
+    if (name) name.value = p.name || "";
+    if (sid) sid.value = p.student_id || "";
+  } catch (err) {
+    setChallengeNote(err.message || String(err), true);
+  }
+}
+
+async function saveChallengeProfile() {
+  try {
+    await postJSON("/api/challenge/profile", {
+      name: document.getElementById("challenge-profile-name").value,
+      student_id: document.getElementById("challenge-profile-sid").value,
+    });
+    setChallengeNote("个人中心已保存。", false);
+  } catch (err) {
+    setChallengeNote(err.message || String(err), true);
+  }
+}
+
+async function refreshChallengeNotices() {
+  const box = document.getElementById("challenge-notice-list");
+  if (!box) return;
+  box.innerHTML = "";
+  try {
+    const data = await getJSON("/api/challenge/notifications");
+    const list = data.notifications || [];
+    if (!list.length) {
+      box.innerHTML = '<p class="muted">暂无通知。</p>';
+      return;
+    }
+    list.forEach((n) => {
+      const el = document.createElement("div");
+      el.className = "platform-card";
+      el.innerHTML = "<h4>" + escapeHtml(n.title || "通知")
+        + (n.read ? "" : ' <span class="chip is-live">未读</span>') + "</h4>"
+        + '<p class="meta">' + escapeHtml(n.created_at || "") + "</p>"
+        + "<p>" + escapeHtml(n.body || "") + "</p>";
+      if (n.feishu_label) {
+        const fl = document.createElement("p");
+        fl.className = "meta";
+        fl.textContent = n.feishu_label + (n.feishu_status === "failed" && n.feishu_error ? "：" + n.feishu_error : "");
+        el.appendChild(fl);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "primary";
+      btn.textContent = "打开结果";
+      btn.addEventListener("click", async () => {
+        try {
+          if (!n.read) {
+            await postJSON("/api/challenge/notifications/" + n.id + "/read", {});
+          }
+          const detailData = await getJSON("/api/challenge/submissions/" + n.submission_id);
+          switchChallengePanel("records");
+          renderReviewBlock(detailData.submission, document.getElementById("challenge-record-detail"));
+          await refreshChallengeBell();
+          await refreshChallengeNotices();
+        } catch (err) {
+          setChallengeNote(err.message || String(err), true);
+        }
+      });
+      const row = document.createElement("div");
+      row.className = "row";
+      row.appendChild(btn);
+      if (n.feishu_status === "failed") {
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "ghost";
+        retry.textContent = "重试发送";
+        retry.addEventListener("click", async () => {
+          retry.disabled = true;
+          try {
+            const res = await postJSON("/api/challenge/notifications/" + n.id + "/feishu-retry", {});
+            const d = res.delivery || {};
+            setFeishuNote(d.status === "sent" ? "已发送到飞书。" : ("飞书发送失败" + (d.error ? "：" + d.error : "。")), d.status !== "sent");
+            await refreshChallengeNotices();
+            await refreshChallengeFeishu();
+          } catch (err) {
+            setFeishuNote(feishuClientError(err), true);
+          } finally {
+            retry.disabled = false;
+          }
+        });
+        row.appendChild(retry);
+      }
+      el.appendChild(row);
+      box.appendChild(el);
+    });
+  } catch (err) {
+    setChallengeNote(err.message || String(err), true);
+  }
+}
+
+function feishuClientError(err) {
+  const text = err && err.message ? String(err.message) : "";
+  if (/[\u4e00-\u9fff]/.test(text) && !/[A-Za-z]/.test(text)) return text;
+  if (err && err.status) return "操作没有成功，请检查填写内容后再试。";
+  return "连接办公助手失败，请稍后刷新页面再试。";
+}
+
+function setFeishuNote(text, isError) {
+  setPlatformNote("challenge-feishu-note", text, isError);
+}
+
+function paintChallengeFeishu(feishu) {
+  const f = feishu || {};
+  const chip = document.getElementById("challenge-feishu-status");
+  if (chip) {
+    chip.textContent = f.status_label || "未连接";
+    chip.classList.toggle("is-live", f.status === "connected");
+  }
+  const saved = document.getElementById("challenge-feishu-saved");
+  if (saved) {
+    if (f.connected && f.webhook_masked) {
+      saved.hidden = false;
+      saved.textContent = "已保存：" + f.webhook_masked + (f.has_secret ? "，已保存签名校验密钥" : "");
+    } else {
+      saved.hidden = true;
+      saved.textContent = "";
+    }
+  }
+  if (f.status === "failed" && f.last_error) {
+    setFeishuNote("发送失败：" + f.last_error, true);
+  }
+}
+
+async function refreshChallengeFeishu() {
+  try {
+    const data = await getJSON("/api/challenge/feishu");
+    paintChallengeFeishu(data.feishu);
+  } catch (err) {
+    setFeishuNote(feishuClientError(err), true);
+  }
+}
+
+async function saveChallengeFeishu() {
+  const webhookEl = document.getElementById("challenge-feishu-webhook");
+  const secretEl = document.getElementById("challenge-feishu-secret");
+  try {
+    const data = await postJSON("/api/challenge/feishu", {
+      webhook: webhookEl ? webhookEl.value.trim() : "",
+      secret: secretEl ? secretEl.value.trim() : "",
+    });
+    if (webhookEl) webhookEl.value = "";
+    if (secretEl) secretEl.value = "";
+    paintChallengeFeishu(data.feishu);
+    setFeishuNote("飞书连接已保存。", false);
+  } catch (err) {
+    setFeishuNote(feishuClientError(err), true);
+  }
+}
+
+async function testChallengeFeishu() {
+  try {
+    const data = await postJSON("/api/challenge/feishu/test", {});
+    paintChallengeFeishu(data.feishu);
+    if (data.sent) setFeishuNote("测试消息已发送。", false);
+    else setFeishuNote("发送失败" + (data.error ? "：" + data.error : "。"), true);
+  } catch (err) {
+    setFeishuNote(feishuClientError(err), true);
+  }
+}
+
+async function disconnectChallengeFeishu() {
+  try {
+    const data = await postJSON("/api/challenge/feishu/disconnect", {});
+    const webhookEl = document.getElementById("challenge-feishu-webhook");
+    const secretEl = document.getElementById("challenge-feishu-secret");
+    if (webhookEl) webhookEl.value = "";
+    if (secretEl) secretEl.value = "";
+    paintChallengeFeishu(data.feishu);
+    setFeishuNote("已断开飞书连接。", false);
+  } catch (err) {
+    setFeishuNote(feishuClientError(err), true);
+  }
+}
+
+async function refreshChallengeBell() {
+  const bell = document.getElementById("challenge-bell");
+  const count = document.getElementById("challenge-bell-count");
+  if (!bell || !count) return;
+  try {
+    const data = await getJSON("/api/challenge/notifications");
+    const unread = (data.notifications || []).filter((n) => !n.read).length;
+    count.textContent = String(unread);
+    bell.hidden = unread <= 0;
+  } catch (err) {
+    bell.hidden = true;
+  }
+}
+
+function bindChallengeUi() {
+  document.querySelectorAll("#challenge-subnav [data-challenge-panel]").forEach((btn) => {
+    btn.addEventListener("click", () => switchChallengePanel(btn.dataset.challengePanel));
+  });
+  const go = document.getElementById("challenge-go-submit");
+  if (go) {
+    go.addEventListener("click", () => {
+      paintChallengeSubmitForm();
+      switchChallengePanel("submit");
+    });
+  }
+  const submitBtn = document.getElementById("challenge-submit-btn");
+  if (submitBtn) submitBtn.addEventListener("click", submitChallenge);
+  const saveBtn = document.getElementById("challenge-profile-save");
+  if (saveBtn) saveBtn.addEventListener("click", saveChallengeProfile);
+  const fsSave = document.getElementById("challenge-feishu-save");
+  if (fsSave) fsSave.addEventListener("click", saveChallengeFeishu);
+  const fsTest = document.getElementById("challenge-feishu-test");
+  if (fsTest) fsTest.addEventListener("click", testChallengeFeishu);
+  const fsOff = document.getElementById("challenge-feishu-disconnect");
+  if (fsOff) fsOff.addEventListener("click", disconnectChallengeFeishu);
+  const fsHelp = document.getElementById("challenge-feishu-help");
+  const fsGuide = document.getElementById("challenge-feishu-guide");
+  const fsHelpWrap = document.getElementById("challenge-feishu-help-wrap");
+  if (fsHelp && fsGuide && fsHelpWrap) {
+    fsHelp.addEventListener("click", (event) => {
+      if (event.button !== 0) return;
+      fsHelpWrap.classList.add("is-dismissed");
+      if (!fsGuide.open) fsGuide.showModal();
+      fsHelp.setAttribute("aria-expanded", "true");
+      document.getElementById("challenge-feishu-guide-body").scrollTop = 0;
+    });
+    ["challenge-feishu-guide-close", "challenge-feishu-guide-done"].forEach((id) => {
+      const closeBtn = document.getElementById(id);
+      if (closeBtn) closeBtn.addEventListener("click", () => fsGuide.close());
+    });
+    fsGuide.addEventListener("close", () => {
+      fsHelp.setAttribute("aria-expanded", "false");
+      fsHelp.focus({ preventScroll: true });
+    });
+    fsHelpWrap.addEventListener("mouseleave", () => fsHelpWrap.classList.remove("is-dismissed"));
+    fsHelp.addEventListener("blur", () => fsHelpWrap.classList.remove("is-dismissed"));
+  }
+  const bell = document.getElementById("challenge-bell");
+  if (bell) {
+    bell.addEventListener("click", () => {
+      switchView("challenge");
+      switchChallengePanel("notices");
+    });
+  }
+}
+

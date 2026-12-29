@@ -20,6 +20,7 @@ import workspace_config
 import platform_hub
 import knowledge_base
 import meeting_workflow
+import challenge_lab
 from agent_loop import (
     DEFAULT_BASE_URL,
     ConfigError,
@@ -157,6 +158,16 @@ def create_app(
     workflows = meeting_workflow.WorkflowStore(path=wf_path)
     workflows.open()
     app.config["WORKFLOWS"] = workflows
+    ch_path = None
+    if store_path is not None:
+        ch_path = Path(store_path).with_name(challenge_lab.CHALLENGE_DB)
+    elif settings_path is not None:
+        ch_path = Path(settings_path).with_name(challenge_lab.CHALLENGE_DB)
+    elif workspace is None:
+        ch_path = install / challenge_lab.CHALLENGE_DB
+    challenge_store = challenge_lab.ChallengeStore(path=ch_path)
+    challenge_store.open()
+    app.config["CHALLENGE"] = challenge_store
     for loaded in app.config["TASKS"].values():
         loaded.platform = hub
         loaded.knowledge = kb
@@ -837,6 +848,166 @@ def create_app(
             hits=hits,
             message=kb.format_search_result(hits),
         )
+
+
+    
+    @app.get("/api/challenge/meta")
+    def challenge_meta():
+        return jsonify(
+            ok=True,
+            challenges=challenge_lab.list_challenges(),
+            dimensions=challenge_lab.score_dimensions(),
+            limits={
+                "max_files": challenge_lab.MAX_FILES,
+                "max_chars": challenge_lab.MAX_CHARS,
+            },
+            model_available=challenge_lab.model_available(),
+        )
+
+    @app.get("/api/challenge/profile")
+    def challenge_profile_get():
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        return jsonify(ok=True, profile=store.get_profile(hub.current_user_id))
+
+    @app.post("/api/challenge/profile")
+    def challenge_profile_save():
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        data = request.get_json(silent=True) or {}
+        try:
+            profile = store.save_profile(
+                hub.current_user_id,
+                str(data.get("name") or ""),
+                str(data.get("student_id") or ""),
+            )
+        except challenge_lab.ChallengeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        hub.audit("challenge.profile", f"{profile['name']} / {profile['student_id']}")
+        return jsonify(ok=True, profile=profile)
+
+    @app.get("/api/challenge/challenges/<challenge_id>")
+    def challenge_detail(challenge_id: str):
+        item = challenge_lab.get_challenge(challenge_id)
+        if not item:
+            return jsonify(ok=False, error="没有这个 Challenge。"), 404
+        return jsonify(ok=True, challenge=item, dimensions=challenge_lab.score_dimensions())
+
+    @app.post("/api/challenge/submit")
+    def challenge_submit():
+        hub = app.config["PLATFORM"]
+        if not hub.can("run_task"):
+            return jsonify(ok=False, error="当前用户不能提交 Challenge。", code="forbidden"), 403
+        store = app.config["CHALLENGE"]
+        data = request.get_json(silent=True) or {}
+        try:
+            submission = store.create_submission(
+                user_id=hub.current_user_id,
+                challenge_id=str(data.get("challenge_id") or ""),
+                repo_url=str(data.get("repo_url") or ""),
+                pasted_source=str(data.get("pasted_source") or ""),
+                how_to_run=str(data.get("how_to_run") or ""),
+                known_issues=str(data.get("known_issues") or ""),
+            )
+        except challenge_lab.ChallengeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        hub.audit(
+            "challenge.submit",
+            f"{submission.get('challenge_name')} / {submission.get('id')}",
+        )
+        return jsonify(ok=True, submission=submission)
+
+    @app.get("/api/challenge/submissions")
+    def challenge_submissions():
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        return jsonify(ok=True, submissions=store.list_submissions(hub.current_user_id))
+
+    @app.get("/api/challenge/submissions/<submission_id>")
+    def challenge_submission_detail(submission_id: str):
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        item = store.get_submission(hub.current_user_id, submission_id)
+        if not item:
+            return jsonify(ok=False, error="没有这条提交，或不属于当前用户。"), 404
+        return jsonify(ok=True, submission=item)
+
+    @app.get("/api/challenge/portfolio")
+    def challenge_portfolio():
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        return jsonify(ok=True, items=store.portfolio(hub.current_user_id))
+
+    @app.get("/api/challenge/notifications")
+    def challenge_notifications():
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        return jsonify(ok=True, notifications=store.list_notifications(hub.current_user_id))
+
+    @app.post("/api/challenge/notifications/<note_id>/read")
+    def challenge_notification_read(note_id: str):
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        note = store.mark_notification_read(hub.current_user_id, note_id)
+        if not note:
+            return jsonify(ok=False, error="没有这条通知。"), 404
+        return jsonify(ok=True, notification=note)
+
+    @app.get("/api/challenge/feishu")
+    def challenge_feishu_get():
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        return jsonify(ok=True, feishu=store.get_feishu(hub.current_user_id))
+
+    @app.post("/api/challenge/feishu")
+    def challenge_feishu_save():
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        data = request.get_json(silent=True) or {}
+        secret = data.get("secret")
+        try:
+            feishu = store.save_feishu(
+                hub.current_user_id,
+                str(data.get("webhook") or ""),
+                None if secret is None else str(secret),
+            )
+            if data.get("clear_secret"):
+                feishu = store.clear_feishu_secret(hub.current_user_id)
+        except challenge_lab.ChallengeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        hub.audit("challenge.feishu", "保存飞书连接")
+        return jsonify(ok=True, feishu=feishu)
+
+    @app.post("/api/challenge/feishu/test")
+    def challenge_feishu_test():
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        try:
+            result = store.test_feishu(hub.current_user_id)
+        except challenge_lab.ChallengeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        hub.audit("challenge.feishu", "发送测试消息：" + ("成功" if result["sent"] else "失败"))
+        return jsonify(ok=True, **result)
+
+    @app.post("/api/challenge/feishu/disconnect")
+    def challenge_feishu_disconnect():
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        feishu = store.disconnect_feishu(hub.current_user_id)
+        hub.audit("challenge.feishu", "断开飞书连接")
+        return jsonify(ok=True, feishu=feishu)
+
+    @app.post("/api/challenge/notifications/<note_id>/feishu-retry")
+    def challenge_feishu_retry(note_id: str):
+        hub = app.config["PLATFORM"]
+        store = app.config["CHALLENGE"]
+        try:
+            result = store.retry_feishu(hub.current_user_id, note_id)
+        except challenge_lab.ChallengeError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        if result is None:
+            return jsonify(ok=False, error="没有这条通知。"), 404
+        return jsonify(ok=True, **result)
 
 
     @app.get("/api/workflows/meeting/meta")

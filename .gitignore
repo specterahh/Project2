@@ -39,3 +39,8 @@ meeting_workflow.sqlite
 meeting_workflow.sqlite-journal
 meeting_workflow.sqlite-wal
 meeting_workflow.sqlite-shm
+
+challenge_lab.sqlite
+challenge_lab.sqlite-journal
+challenge_lab.sqlite-wal
+challenge_lab.sqlite-shm
